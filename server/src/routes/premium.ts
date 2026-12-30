@@ -1,14 +1,16 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
-import { getSetting, setSetting, getDb } from '../db/index.js';
+import { getSetting, getDb } from '../db/index.js';
 import {
   SETTING_LICENSE_KEY,
   SETTING_LICENSE_STATUS,
   catalogBaseUrl,
   catalogFetch,
+  getCatalogLead,
   getCachedLicenseStatus,
   getSyncState,
   refreshLicenseStatus,
+  storeActivatedLicense,
   syncCatalog,
   validateLicenseKey,
 } from '../services/catalog-sync.js';
@@ -35,6 +37,11 @@ function statusPayload() {
 /** GET /api/premium — everything the Premium page renders. */
 premiumRouter.get('/', (_req: Request, res: Response) => {
   res.json(statusPayload());
+});
+
+/** GET /api/premium/lead — separate, so a slow network never holds up the page. */
+premiumRouter.get('/lead', async (_req: Request, res: Response) => {
+  res.json({ newModels: await getCatalogLead() });
 });
 
 /**
@@ -67,8 +74,7 @@ premiumRouter.post('/key', async (req: Request, res: Response) => {
     return;
   }
 
-  setSetting(SETTING_LICENSE_KEY, key);
-  await refreshLicenseStatus();
+  await storeActivatedLicense(key, result);
   const sync = await syncCatalog(true);
   res.json({ ...statusPayload(), sync });
 });

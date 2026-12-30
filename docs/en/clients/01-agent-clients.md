@@ -5,6 +5,8 @@
 [← Back to README](../README.md) · [Documentation index](../README.md) · [All supported agents](02-supported-agents.md)
 
 - [OpenAI-compatible clients](#openai-compatible-clients)
+- [Dyad](#dyad)
+- [Claude Desktop (third-party gateway)](#claude-desktop-third-party-gateway)
 - [Coding agents](#coding-agents)
 - [QwenPaw](#qwenpaw)
 - [Native Gemini clients](#native-gemini-clients)
@@ -23,7 +25,170 @@ Any client that can target an OpenAI-compatible base URL can use FreeLLMAPI:
 - **Local GPU boxes**: add custom OpenAI-compatible endpoints for Ollama,
   llama.cpp, LM Studio, vLLM, or an internal gateway.
 
+## Tencent WorkBuddy
+
+WorkBuddy's custom model form sends requests to the URL exactly as typed; it
+does not add `/chat/completions`. In the chat view open the model picker,
+choose **+ Configure Custom Model**, pick **Custom**, and fill in:
+
+- **URL**: `http://127.0.0.1:31415/v1/chat/completions` for the desktop app,
+  or `http://localhost:3001/v1/chat/completions` for a self-hosted server.
+  Since v0.16.53 the bare `…/v1` also works.
+- **API Key**: the unified key from the dashboard (or the tray popover).
+- **Model**: `auto` to let FreeLLMAPI pick, or any model id from the
+  dashboard's Models page.
+
+WorkBuddy only speaks OpenAI Chat Completions for custom models, which is what
+FreeLLMAPI serves on that URL. You still need at least one provider key under
+**Keys**; check that requests work in the **Playground** first. If WorkBuddy
+runs on a different machine, turn on **Allow LAN access** in the desktop app's
+tray menu and use that machine's LAN address instead of `127.0.0.1`.
+
+## Dyad
+
+[Dyad](https://www.dyad.sh) is an open-source desktop app builder. It talks to
+FreeLLMAPI as a custom OpenAI-compatible provider over Chat Completions, with
+streaming and tool calls. Dyad stores custom providers in its own database and
+keeps the key in the system keychain, so there is no config file to write;
+`npx freellmapi setup-dyad --url http://localhost:3001` prints the values with
+your key filled in.
+
+1. In Dyad open **Settings**, scroll to **AI Providers** and choose **Add
+   custom provider**.
+2. Fill in the form:
+   - **Provider ID**: `freellmapi` (no spaces)
+   - **Display Name**: `FreeLLMAPI`
+   - **API Base URL**: `http://localhost:3001/v1` for a self-hosted server, or
+     `http://127.0.0.1:31415/v1` for the desktop app. Keep `/v1`: Dyad adds
+     `/models` and `/chat/completions` to this URL as typed.
+   - **Environment Variable**: leave empty.
+3. Open the new **FreeLLMAPI** provider, choose **Setup API Key** and paste
+   the unified key from the dashboard.
+4. Under **Models**, choose **Import Models** to pick from the live model list,
+   or **Add Custom Model** with **Model ID** `auto` (FreeLLMAPI picks the
+   model) or any id from the Models page. **Max Output Tokens** and **Context
+   Window** can stay empty.
+5. Pick the model in Dyad's chat model picker.
+
+If Dyad reports "The provider endpoint did not return valid JSON" when you
+import models, or a `404 Not Found` with an HTML body when you chat, the base
+URL is missing `/v1`. Newer FreeLLMAPI builds also accept the bare origin, but
+`/v1` works with every version.
+
+## Claude Desktop (third-party gateway)
+
+Claude Desktop can use FreeLLMAPI as a third-party inference gateway. It speaks
+the Anthropic Messages API, so the base URL is the **bare origin, without
+`/v1`**. Claude Desktop appends `/v1/models` and `/v1/messages` itself.
+
+FreeLLMAPI is not a Claude skill, plugin or extension. You do not upload any
+file into Claude. FreeLLMAPI runs on your computer, and Claude Desktop sends
+its requests there. You only give Claude Desktop two values: a URL and a key.
+
+1. In Claude Desktop, sign out if you are signed in. On the sign-in screen, open
+   the menu: the menu bar on macOS, or the **☰** menu at the top left on Windows
+   and Linux.
+2. Choose **Help → Troubleshooting → Enable Developer Mode**, then
+   **Developer → Configure Third-Party Inference…**.
+3. In the **Connection** section, set **Inference provider** to **Gateway** and
+   **Credential kind** to **Static API key**.
+4. Set the **Gateway base URL** to `http://127.0.0.1:31415` for the desktop app,
+   or `http://localhost:3001` for a server install.
+   - In the desktop app, the tray panel's **Copy Claude URL** button copies this.
+   - On the dashboard it is the **Claude base URL** on the Keys page's **Anthropic** tab.
+5. Paste the unified key from the dashboard into **Gateway API key**. FreeLLMAPI
+   accepts both **Gateway auth scheme** options, **Bearer** and **x-api-key**.
+6. Click **Test connection**. Model discovery lists `claude-opus-*`, `claude-sonnet-*`
+   and `claude-haiku-*` ids, which route to your free models according to the
+   Claude model mapping on the Keys page.
+7. Click **Apply Changes**, then **Save & Restart**. The sign-in screen then lets
+   you start Claude Desktop with FreeLLMAPI.
+
+To go back to your normal Claude account, choose the Anthropic sign-in option on
+the sign-in screen. The menu names come from Anthropic's
+[installation guide](https://claude.com/docs/third-party/claude-desktop/installation)
+and can change in a later version of Claude Desktop.
+
+If you paste the OpenAI-style URL (`.../v1`) by mistake, Claude Desktop calls
+`/v1/v1/models`. FreeLLMAPI now collapses the duplicate `/v1`, so this works
+anyway, but older builds answer 404 with "Gateway /v1/models returned HTTP 404".
+
+**Inference check times out** ("Gateway was unreachable: The operation was
+aborted due to timeout"): the connection test sends one small request,
+`max_tokens: 1`, to a discovered model, usually `claude-haiku-4-5`. Claude
+Desktop gives up after a short wait, while FreeLLMAPI answers only once a free
+model has replied.
+
+- Update FreeLLMAPI. Older builds tried model after model when a reasoning model
+  used up that 1-token budget before writing any text, so the test could run
+  past the time limit.
+- Open the dashboard's **Logs** page and find the request to `claude-haiku-4-5`.
+  It shows which model answered and how long it took.
+- If the first model is slow, map **Haiku** to a fast model in the Claude model
+  mapping on the Keys page, then run the test again.
+- Opening `http://127.0.0.1:31415/v1/messages` in a browser does not test
+  anything: the endpoint takes POST requests only, so a browser always gets an
+  error there.
+
+**"Zip file contains path with invalid characters"**: Claude shows this message
+when it rejects a zip on its skill or plugin upload screen (**Upload skill** on
+claude.ai, or **Upload plugin** in Claude Desktop). FreeLLMAPI does not make
+this message, and no FreeLLMAPI file is meant to be uploaded there.
+
+- To use FreeLLMAPI with Claude Desktop, do not upload anything. Follow the
+  steps above: a URL and a key are all that Claude Desktop needs.
+- The FreeLLMAPI downloads (the GitHub source code ZIP, or a release file such
+  as `FreeLLMAPI-<version>-win.zip`) are not skills. Unzip the release and run
+  the app on your computer, as in [Install](../install/01-install.md).
+- If you upload your own skill: Anthropic does not document the exact rule.
+  Reports from other projects link this message to two causes: file or folder
+  names with non-English letters, and zips made on Windows with PowerShell
+  `Compress-Archive`, which can write `\` in paths. Rename the files to plain
+  letters, numbers and dashes. Then make the zip again with 7-Zip, or with
+  `zip -r my-skill.zip my-skill/` on macOS or Linux. Anthropic's help says the
+  zip must hold one skill folder with a `SKILL.md` file:
+  [Use skills in Claude](https://support.claude.com/en/articles/12512180-use-skills-in-claude).
+
 ## Coding agents
+
+Install the agent itself first: FreeLLMAPI does not bundle it. For Claude Code, see
+[the Claude Code setup guide](https://docs.claude.com/en/docs/claude-code/setup), then check
+that `claude --version` works in a new terminal. The desktop app listens on
+`http://127.0.0.1:31415`, so use that in place of `http://localhost:3001` below.
+
+On Windows (PowerShell), with the unified key from the dashboard:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:31415"
+$env:ANTHROPIC_AUTH_TOKEN = "<unified-key>"
+$env:CLAUDE_CODE_AUTO_MODE_SERVER = "0"
+claude
+```
+
+`CLAUDE_CODE_AUTO_MODE_SERVER=0` keeps Claude Code's auto mode working behind
+FreeLLMAPI: Anthropic's server-side action review cannot run on non-Anthropic
+models, so Claude Code checks actions with its own classifier requests through
+the gateway and does not show the "isn't eligible" notice. `setup-claude` and
+`launch` set it for you. See the [REST API notes](../api/01-rest-api.md).
+
+### Images in Claude Code
+
+Claude Code sends an image in two ways, and both reach the model through
+FreeLLMAPI:
+
+- **Paste:** `Alt+V` on Windows and WSL, `Ctrl+V` on macOS and Linux. An
+  `[Image #1]` chip shows that the image is attached. See
+  [Claude Code: work with images](https://code.claude.com/docs/en/common-workflows#work-with-images).
+- **File path:** drag the file into the window, or type its path (for example
+  `look at C:\Users\me\Pictures\shot.png`). Claude Code reads the file with its
+  Read tool, and FreeLLMAPI passes the image on to the model.
+
+A request with an image goes only to a model with the **Vision** badge. Enable
+at least one on **Models > Chat** (the **Vision** filter lists them) and add a
+key for its provider on the **Keys** page. With no usable vision model, the
+request fails at once with `422 no_vision_model` and a message that says what
+to enable; a text-only model never answers in its place. PDFs cannot be passed
+to the model; send the text instead.
 
 Use the generator instead of hand-editing a client configuration:
 
@@ -60,6 +225,7 @@ context windows.
 | **Pi** | `setup-pi` | `http://localhost:3001/v1` | OpenAI Chat (`api: openai-completions`) |
 | **Reasonix** | `setup-reasonix` | `http://localhost:3001/v1` | OpenAI Chat (`kind = "openai"`) |
 | **ZCode** | `setup-zcode` | `http://localhost:3001/v1` | OpenAI Chat (`openai-chat-completions`) |
+| **Zero** | `setup-zero` | `http://localhost:3001/v1` | OpenAI Chat (`openai-compatible`) |
 | **QwenPaw** | Manual setup | `http://localhost:3001/v1` | OpenAI Chat (`chat.completions`) |
 | **Cursor** | `setup-cursor` prints the guide | public `https://…/v1` | OpenAI Chat |
 | **Anything else** | `setup-generic` prints a ready block | `http://localhost:3001/v1` | OpenAI Chat |
@@ -67,8 +233,33 @@ context windows.
 The root-vs-`/v1` distinction matters: Claude Code expects the server root
 because it appends the Anthropic Messages path. OpenAI-compatible clients in
 this table—including Cline, Aider, Goose, Codex, Continue, OpenCode, Qwen,
-Roo, Kilo, Crush, MiMo Code, AtomCode, OpenClaw, Hermes Agent, Pi, Reasonix, ZCode, QwenPaw, and DeepSeek Harness—expect their configured
+Roo, Kilo, Crush, MiMo Code, AtomCode, OpenClaw, Hermes Agent, Pi, Reasonix, ZCode, Zero, QwenPaw, and DeepSeek Harness—expect their configured
 base URL to include `/v1`.
+
+`setup-codex` writes the provider to `~/.codex/config.toml` (`$CODEX_HOME` when
+set). The key goes into `~/.codex/.env` (mode 0600) as `FREELLMAPI_API_KEY`,
+which Codex loads at startup, so nothing needs exporting; `config.toml` only
+names it with `env_key`.
+
+The ChatGPT desktop app reads the same file, so it switches to FreeLLMAPI too.
+To go back, press **Undo** on the Codex card in the desktop app, or run
+`npx freellmapi setup-codex --undo`. Both restore your earlier model settings and
+keep everything else in the file. Uninstalling FreeLLMAPI does not change Codex,
+so undo it first, or run the command afterwards.
+
+Codex prints "Model metadata for `auto` not found" on every run because it
+does not know the gateway's model ids. To give it real metadata (context
+window, image support), point the provider's `model_catalog_url` at
+`/v1/codex/models` in `~/.codex/config.toml`:
+
+```toml
+[model_providers.freellmapi]
+# ...existing base_url, env_key and wire_api...
+model_catalog_url = "http://localhost:3001/v1/codex/models"
+```
+
+The catalog keeps Codex's own default system prompt and tool settings, so
+only the warning and the context window change.
 
 ### DeepSeek Harness (`dsh`)
 
@@ -78,10 +269,14 @@ every provider as a route under `llm-pi-ai.providers` in
 `freellmapi` route there — `api: openai-completions`, the gateway's `/v1`
 base URL, and the live catalog as the route's `models` list, which DSH
 requires for a provider its installed catalog does not ship — and makes
-`freellmapi/auto` the default model. The key goes into `$DSH_HOME/.env`
-(mode 0600) as `FREELLMAPI_API_KEY`, the environment layer DSH reads on its
-own, so nothing needs exporting. Both writes are structural merges: other
-routes, comments, and settings in the file are left as they were.
+`freellmapi/auto` the default model. Current DSH releases apply
+`$DSH_HOME/cordis.patch.yml` to every profile instead, so the same settings
+also go there; `settings.yaml` is skipped once DSH has imported it
+(`settings.yaml.imported` exists and `settings.yaml` does not). The key goes
+into `$DSH_HOME/.env` (mode 0600) as `FREELLMAPI_API_KEY`, the environment
+layer DSH reads on its own, so nothing needs exporting. All writes are
+structural merges: other routes, comments, and settings in the file are left
+as they were.
 
 ```bash
 npx freellmapi setup-dsh --url http://localhost:3001 --api-key <unified-key>
@@ -295,6 +490,29 @@ Agents page's "seen recently" badge keys on. The older `~/.zcode/v2/config.json`
 and `~/.zcode/cli/config.json` files are only read once, for migration, so
 editing them has no effect.
 
+### Zero (`zero`)
+
+[Zero](https://github.com/Twigpine/zero) is a local terminal coding agent
+written in Go with durable sessions and permission controls. It reads
+`~/.config/zero/config.json` (`$XDG_CONFIG_HOME/zero/config.json` on
+macOS/Linux, `%APPDATA%\zero\config.json` on Windows). `setup-zero` adds a
+`freellmapi` entry under `providers` (`provider: "openai-compatible"`, the
+gateway's `/v1` as `baseURL`, and the chosen model) and sets `activeProvider`
+to `"freellmapi"`. Other providers are kept, and rerunning replaces only the
+`freellmapi` entry. The key is written with `0600` permissions and Zero moves
+inline keys into its credential store on startup.
+
+```bash
+npx freellmapi setup-zero --url http://localhost:3001 --api-key <unified-key>
+npm install -g @twigpine/zero
+zero exec "Say hello"
+```
+
+`--profile <name>` adds a second `freellmapi-<name>` provider without changing
+`activeProvider`; switch to it with `/provider` in Zero. Zero sends
+`User-Agent: zero/<version>` on every model request, which is what the Agents
+page's "seen recently" badge keys on.
+
 ### QwenPaw
 
 [QwenPaw](https://github.com/agentscope-ai/QwenPaw) supports custom providers
@@ -352,8 +570,8 @@ Ollama emulation is off by default. Enable one of these modes on
   published port — use `key-required` for Docker deployments.
 - `key-required`: clients must send `Authorization: Bearer <unified-key>`.
 
-The exact endpoints are `/api/tags`, `/api/chat`, `/api/generate`, `/api/show`,
-`/api/version`, `/api/embed`, and legacy `/api/embeddings`. Streaming uses
+The exact endpoints are `/api/tags`, `/api/ps`, `/api/chat`, `/api/generate`,
+`/api/show`, `/api/version`, `/api/embed`, and legacy `/api/embeddings`. Streaming uses
 newline-delimited JSON, not SSE. Point Zed, JetBrains AI Assistant, or another
 Ollama-capable client at `http://localhost:3001`.
 
@@ -374,6 +592,9 @@ because URLs routinely leak into shell history, reverse-proxy logs, and
 telemetry.
 
 ## MCP server
+
+> To let an agent install and set up FreeLLMAPI for you, use the
+> [setup MCP server](03-setup-mcp.md). This section is about the router's own `/mcp` endpoint.
 
 On top of the OpenAI-compatible API, the router is an **MCP server**: agents can ask a
 FreeLLMAPI model to perform a text task and introspect the gateway mid-session (usable

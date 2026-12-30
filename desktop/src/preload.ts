@@ -30,6 +30,30 @@ contextBridge.exposeInMainWorld('__FREEAPI_PLATFORM__', process.platform);
 // runs as.
 contextBridge.exposeInMainWorld('__FREEAPI_SESSION__', () => ipcRenderer.invoke('freeapi:session-token'));
 
+// Stop in the Playground, before the answer starts. On Windows the main process
+// answers the window's requests itself and does not see the page give up
+// (dashboard-transport.ts). It can only cancel a request this window made.
+contextBridge.exposeInMainWorld('__FREEAPI_CANCEL__', (id: string) => ipcRenderer.send('freeapi:cancel-request', id));
+
+// "Start on system startup" for the dashboard's Settings dialog. Mirrors the
+// popover's login-item toggle, but as a narrow get/set pair the dashboard can
+// call. Reads the OS-level "open at login" flag so the switch reflects reality
+// (and stays in sync with the popover's own toggle). Electron's login items
+// only work on macOS and Windows; on Linux setLoginItemSettings is a no-op, so
+// the bridge is not exposed there and the dashboard hides the switch.
+if (process.platform === 'darwin' || process.platform === 'win32') {
+  contextBridge.exposeInMainWorld('__FREEAPI_AGENT_SETUP__', {
+    details: (id: string) => ipcRenderer.invoke('freeapi:agent-details', id),
+    connect: (id: string) => ipcRenderer.invoke('freeapi:agent-connect', id),
+    launch: (id: string) => ipcRenderer.invoke('freeapi:agent-launch', id),
+    undo: (id: string) => ipcRenderer.invoke('freeapi:agent-undo', id),
+  });
+  contextBridge.exposeInMainWorld('__FREEAPI_LOGIN_ITEM__', {
+    get: () => ipcRenderer.invoke('freeapi:get-login-item'),
+    set: (open: boolean) => ipcRenderer.invoke('freeapi:set-login-item', open),
+  });
+}
+
 // The running build's version, so the dashboard can show which one it is and
 // offer a check against the published releases (#703). Arrives the same way the
 // token does; absent in a browser, where the dashboard simply omits the row

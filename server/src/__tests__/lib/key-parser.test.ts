@@ -14,6 +14,23 @@ import {
 } from '../../lib/key-parser.js';
 
 describe('key parser', () => {
+  it('imports FreeTTS credentials by environment name and provider alias', () => {
+    expect(detectPlatform('FREETTS_')).toBe('freetts');
+    expect(detectPlatform('FREE_TTS_')).toBe('freetts');
+    expect(AUTH_JSON_PROVIDER_MAP['freetts.org']).toBe('freetts');
+    expect(parseKeysFromFile('FREETTS_API_KEY=ft_live_synthetic_not_a_real_key', '.env').keys).toEqual([
+      expect.objectContaining({ platform: 'freetts', rawKey: 'FREETTS_API_KEY=ft_live_synthetic_not_a_real_key' }),
+    ]);
+  });
+  it('imports Varosity keys by environment name or provider alias', () => {
+    expect(detectPlatform('VAROSITY_')).toBe('varosity');
+    expect(detectPlatform('RIME_')).toBe('rime');
+    expect(AUTH_JSON_PROVIDER_MAP['rime.ai']).toBe('rime');
+    expect(AUTH_JSON_PROVIDER_MAP['varosity.ai']).toBe('varosity');
+    expect(parseKeysFromFile('VAROSITY_API_KEY=vsk_test_not_a_real_key_12345', '.env').keys).toEqual([
+      expect.objectContaining({ platform: 'varosity', rawKey: 'VAROSITY_API_KEY=vsk_test_not_a_real_key_12345' }),
+    ]);
+  });
   it('parses dotenv key/value files', () => {
     expect(parseDotEnv('GOOGLE_API_KEY="ai-test"\nGROQ_API_KEY=gsk-test # comment')).toEqual([
       { key: 'GOOGLE_API_KEY', value: 'ai-test' },
@@ -115,7 +132,6 @@ describe('key parser', () => {
     expect(detectPlatform('DREAMPROMPTING_')).toBe('dreamprompting');
     expect(detectPlatform('DREAM_PROMPTING_')).toBe('dreamprompting');
     expect(detectPlatform('WATERFALL_')).toBe('waterfall');
-    expect(detectPlatform('LOGFARE_')).toBe('logfare');
     expect(detectPlatform('SEPTOR_')).toBe('septor');
     expect(detectPlatform('SEPTORLABS_')).toBe('septor');
     expect(detectPlatform('SEPTOR_LABS_')).toBe('septor');
@@ -151,7 +167,6 @@ describe('key parser', () => {
     expect(AUTH_JSON_PROVIDER_MAP['dreamprompting']).toBe('dreamprompting');
     expect(AUTH_JSON_PROVIDER_MAP['dream-prompting']).toBe('dreamprompting');
     expect(AUTH_JSON_PROVIDER_MAP['waterfall']).toBe('waterfall');
-    expect(AUTH_JSON_PROVIDER_MAP['logfare']).toBe('logfare');
     const result = parseAuthJson(JSON.stringify({
       credential_pool: {
         gemini: [{ id: '1', label: 'Gemini', auth_type: 'api_key', access_token: 'AIza-test' }],
@@ -172,7 +187,7 @@ describe('key parser', () => {
     expect(result.skipped).toEqual(['PORT: value does not look like an API key']);
   });
 
-  it.each([['CLOD', 'clod'], ['SPEECHIFY', 'speechify'], ['BLAZE', 'blaze'], ['BLAZEAPI', 'blaze'], ['LUCIDITY', 'lucidity'], ['AIRFORCE', 'airforce'], ['API_AIRFORCE', 'airforce'], ['DREAMPROMPTING', 'dreamprompting'], ['DREAM_PROMPTING', 'dreamprompting'], ['WATERFALL', 'waterfall'], ['LOGFARE', 'logfare']])('imports %s environment keys', (prefix, platform) => {
+  it.each([['CLOD', 'clod'], ['SPEECHIFY', 'speechify'], ['BLAZE', 'blaze'], ['BLAZEAPI', 'blaze'], ['LUCIDITY', 'lucidity'], ['AIRFORCE', 'airforce'], ['API_AIRFORCE', 'airforce'], ['DREAMPROMPTING', 'dreamprompting'], ['DREAM_PROMPTING', 'dreamprompting'], ['WATERFALL', 'waterfall']])('imports %s environment keys', (prefix, platform) => {
     const result = parseKeysFromFile(`${prefix}_API_KEY=not-a-real-provider-key`, 'keys.env');
     expect(result.keys).toHaveLength(1);
     expect(result.keys[0].platform).toBe(platform);

@@ -5,6 +5,7 @@
 
 export function isRetryableError(err: any): boolean {
   const msg = (err.message ?? '').toLowerCase();
+  if (err?.status === 400 && (err?.providerRejection === 'upstream' || err?.providerRejection === 'request' || err?.providerRejection === 'model')) return true;
   // Trust the upstream HTTP status the provider attached to the error first
   // (providerHttpError in providers/base.ts sets err.status on every adapter).
   // This structured check is the robust primary signal; the message-substring
@@ -15,28 +16,35 @@ export function isRetryableError(err: any): boolean {
   // the chain — because the old code matched specific substrings and ignored
   // err.status for every code except 403. 408 (request timeout), 409 (conflict),
   // 410 (model pulled upstream), 429 (rate limit) and all 5xx are transient or
-  // fail-over-able; 400/401 stay fatal (status 0 here, handled by the absence of a
-  // matching rule) and 403 is handled by isModelAccessForbiddenError below.
+  // fail-over-able. Bare 400 and 401 stay fatal; explicitly marked provider-side
+  // 400s may fail over. 403 is handled by isModelAccessForbiddenError below.
   // 422 (notably Mistral's strict validation) is a provider-side request-shape
   // rejection: fail over to another provider, but if the whole chain rejects it
   // exhaustedRetryError renders a client-facing 400 via isProviderBadRequestError.
   const status = typeof err?.status === 'number' ? err.status : 0;
-  if (status === 408 || status === 409 || status === 410 || status === 422 || status === 429 || status >= 500) return true;
-  return msg.includes('429') || msg.includes('rate limit') || msg.includes('too many requests')
+  // 405 (Method Not Allowed): the relay or the gateway in front of it refused
+  // the POST outright — a login page, a WAF, a wrong base path. That is a fact
+  // about THIS upstream's entrance, not about the request payload, so another
+  // provider in the chain can serve it. Before this rule the ladder stopped on
+  // the dead entrance and the client got a 502.
+  if (isMethodNotAllowedError(err)) return true;
+  if (status === 404 || status === 408 || status === 409 || status === 410 || status === 413 || status === 422 || status === 429 || status >= 500) return true;
+  const codeInMessage = status === 0 && /\b(?:404|410|413|429|500|503)\b/.test(msg);
+  return codeInMessage || msg.includes('rate limit') || msg.includes('too many requests')
     || msg.includes('quota') || msg.includes('resource_exhausted')
     || msg.includes('aborted') || msg.includes('timeout') || msg.includes('etimedout')
     || msg.includes('econnrefused') || msg.includes('econnreset')
     || msg.includes('fetch failed')    // undici transport error (proxy down, DNS, TLS, etc.)
-    || msg.includes('503') || msg.includes('unavailable')
+    || msg.includes('unavailable')
     // Provider marks the hosted deployment itself as sick (NVIDIA NIM's
     // "DEGRADED function cannot be invoked" arrives as a 400, #522). The
     // 'api error 400' rule below already catches the NIM shape; this keeps
     // degraded conditions retryable even when a provider words it differently.
     || msg.includes('degraded')
-    || msg.includes('500') || msg.includes('internal server error')
+    || msg.includes('internal server error')
     // 413: this model's payload limit is too small for the request, but another
     // provider in the fallback chain may have a larger limit. Same reasoning as 503.
-    || msg.includes('413') || msg.includes('payload too large') || msg.includes('request body too large')
+    || msg.includes('payload too large') || msg.includes('request body too large')
     || msg.includes('request entity too large') || msg.includes('content too large')
     // Context/prompt-too-large in all its provider wordings (Anthropic "prompt
     // is too long", Google "input token count ... exceeds", OpenAI "maximum
@@ -47,13 +55,13 @@ export function isRetryableError(err: any): boolean {
     // 404: model deprecated/removed upstream (e.g. OpenRouter's "no endpoints found"
     // for a model that's been pulled). Rotate to the next model in the chain —
     // setCooldown + the health checker will avoid this model on subsequent requests.
-    || msg.includes('404') || msg.includes('not found') || msg.includes('no endpoints found')
+    || msg.includes('not found') || msg.includes('no endpoints found')
     // 410: the model/endpoint was permanently removed upstream (e.g. Ollama Cloud
     // "API error 410: Gone", #339). Like a 404 it won't return on this provider, so
     // rotate to the next route; isModelNotFoundError benches the whole model. The
     // structured status check above already catches the 410 when the provider
     // attaches err.status — this is the text fallback for errors that don't.
-    || msg.includes('410') || msg.includes('gone')
+    || msg.includes('gone')
     // 403: the key is valid (it passed validateKey, and the health checker
     // disables truly-forbidden keys) but this specific model is off-limits to
     // the key's tier — e.g. gpt-4o on GitHub Models' free tier, subscription-only
@@ -63,8 +71,8 @@ export function isRetryableError(err: any): boolean {
     || isModelAccessForbiddenError(err)
     // 400: one provider may reject parameters another accepts (e.g. max_tokens
     // limits, unsupported params). The matching pattern is "api error 400"
-    // which comes from the OpenAI-compat provider's error formatting, not
-    // a bare "400" which is deliberately non-retryable for validation errors.
+    // which comes from the OpenAI-compat provider's error formatting. Marked
+    // provider rejections are handled above; bare validation 400s stay fatal.
     || msg.includes('api error 400')
     // 422: Mistral and other strict OpenAI-compatible endpoints use
     // Unprocessable Entity for request-shape validation. Rotate to a provider
@@ -108,6 +116,24 @@ export function isRetryableError(err: any): boolean {
     // above is unchanged, and this is a second, structured signal for the
     // errors whose real cause never reaches the text we match on.
     || isTransportError(err);
+}
+
+/**
+ * HTTP 405 (Method Not Allowed) from an upstream chat endpoint: the relay or
+ * the gateway in front of it refused the POST itself — a login page, a WAF, a
+ * wrong base path, an HTML error page. Distinct from a bad request: the payload
+ * was never judged, so another candidate can serve the same request. Adapters
+ * that attach `status` (providerHttpError) are matched structurally; the text
+ * rules cover adapters that only format the number into the message.
+ */
+export function isMethodNotAllowedError(err: any): boolean {
+  if (typeof err?.status === 'number' && err.status === 405) return true;
+  // A structured status other than 405 is authoritative: a 400/422 whose body
+  // happens to quote "method not allowed" (a tool or parameter name, an
+  // upstream's own wording) must keep its own classification.
+  if (typeof err?.status === 'number' && err.status !== 0) return false;
+  const msg = String(err?.message ?? '');
+  return /(?:api error|status|http)\s*:?\s*405\b/i.test(msg) || /method not allowed/i.test(msg);
 }
 
 // ── Transport failures hidden in the cause chain (undici) ────────────────────
@@ -202,6 +228,44 @@ export function isTransportError(err: any): boolean {
     // condition, and retrying that around the entire chain would burn every
     // candidate on a request that can never succeed.
     if (msg.trim() === 'terminated') return true;
+  }
+  return false;
+}
+
+// ── Connection-level failures (#2080) ────────────────────────────────────────
+// The subset of transport failures that is about the HOST, not the model: the
+// TCP/TLS connection was reset, refused, never resolved or never opened. One
+// provider serves every model of its platform from the same host (NVIDIA NIM:
+// integrate.api.nvidia.com), so a sibling model on the same key would hit the
+// same dead connection. Deliberately excluded: response-header / body timeouts
+// and a bare "terminated", which can be one slow model on a healthy host.
+const HOST_CONNECTION_ERROR_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'EPIPE', 'EAI_AGAIN', 'ENOTFOUND',
+  'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_CLOSED',
+]);
+
+const HOST_CONNECTION_MESSAGE_HINTS = [
+  'econnreset', 'econnrefused', 'enotfound', 'eai_again', 'ehostunreach', 'enetunreach',
+  'socket hang up', 'other side closed', 'client network socket disconnected',
+];
+
+/** True when the error says the provider's HOST could not be reached or
+ *  dropped the connection (reset, refused, DNS, TLS handshake), as opposed to
+ *  a model being slow. Never true for a response with an HTTP status, or for
+ *  the gateway's own aborts. */
+export function isHostConnectionError(err: any): boolean {
+  if (err == null) return false;
+  if (typeof err.status === 'number' && err.status > 0) return false;
+  if (isClientAbortError(err) || isHedgeAbortError(err)) return false;
+  for (const { code, message } of errorChainLinks(err)) {
+    if (code && HOST_CONNECTION_ERROR_CODES.has(code)) return true;
+    const msg = message.toLowerCase();
+    if (!msg) continue;
+    // undici's wording for a connection that never opened (DNS, TLS, proxy),
+    // with or without the cause code describeFetchFailure appends.
+    if (msg === 'fetch failed' || msg.startsWith('fetch failed (')) return true;
+    if (HOST_CONNECTION_MESSAGE_HINTS.some(hint => msg.includes(hint))) return true;
   }
   return false;
 }
@@ -326,7 +390,14 @@ export function isAbortLikeError(err: any): boolean {
 //     could exhaust into a client-blaming 400 "rejected the request as invalid".
 //     Generic auth wording (unauthorized etc.) stays excluded on a 400 so
 //     ordinary payload rejections never classify as key-auth.
-//   - any other status → not key-auth (e.g. a 403 stays model-forbidden).
+//   - 403 → key-auth ONLY when the body says the KEY itself is invalid
+//     ("Invalid API key", invalid_api_key, "Incorrect API key"). Some relays
+//     answer a bad key with 403 (LLMTR: `403 {"type":"auth_error","message":
+//     "Invalid API key"}`); read as model-forbidden, that skipped the model for
+//     the request and gave it a day-long tier bench, so a sibling key on the
+//     same model was never tried. Any other 403 (forbidden, a tier or plan
+//     gate, a suspended account, an empty wallet) keeps its own handling.
+//   - any other status → not key-auth.
 //   - no status at all → key-specific OR generic auth substrings.
 export function isKeyAuthError(err: any): boolean {
   const status = typeof err?.status === 'number' ? err.status : 0;
@@ -336,13 +407,15 @@ export function isKeyAuthError(err: any): boolean {
     || msg.includes('api key expired')
     || msg.includes('api_key_invalid');
   if (status === 400) return keySpecific;
-  if (status !== 0) return false;
-  return keySpecific
-    || msg.includes('401')
-    || msg.includes('unauthorized')
+  const keyInvalid = keySpecific
     || msg.includes('invalid api key')
     || msg.includes('invalid_api_key')
-    || msg.includes('incorrect api key')
+    || msg.includes('incorrect api key');
+  if (status === 403) return keyInvalid;
+  if (status !== 0) return false;
+  return keyInvalid
+    || msg.includes('401')
+    || msg.includes('unauthorized')
     || msg.includes('authentication failed');
 }
 
@@ -387,7 +460,8 @@ export function isProviderDegradedError(err: any): boolean {
 const MODEL_SCOPED_OVERLOAD = /\b(?:this|the) model is (?:currently )?(?:experiencing high demand|overloaded)\b/;
 
 export function isModelScopedOverloadError(err: any): boolean {
-  return MODEL_SCOPED_OVERLOAD.test((err?.message ?? '').toLowerCase());
+  return typeof err?.status === 'number' && err.status >= 500
+    && MODEL_SCOPED_OVERLOAD.test((err?.message ?? '').toLowerCase());
 }
 
 // #788: provider-level failures — 5xx, timeouts, transport/network errors, a
@@ -469,7 +543,27 @@ export function isProviderMomentFailure(err: any): boolean {
 // injecting a filter verdict in place of the model's reply belong here.
 const CLASSIFICATION_RELAY_PLATFORMS = new Set(['kilo']);
 
+// In-band relay quota notices: HTTP 200 whose entire "completion" is a
+// quota/abuse-prevention message instead of a model reply, with 0 output
+// tokens. Observed from aihubmix `*-free` models (platform 'custom'):
+//   "Sorry, to prevent abuse of free resources, accounts that have not been
+//    recharged can only try 10 times..."
+// Treated like an empty completion so the fallback loop fails over (and the
+// route is benched) instead of serving the notice as the answer. Kept narrow:
+// anchored to the START of the reply (optionally after "Sorry,"), using the
+// relay's own distinctive phrasing, and only for short replies — a real answer
+// that merely quotes or discusses such a notice is never caught.
+const IN_BAND_QUOTA_NOTICE = /^(?:sorry[\s,.!:;-]*)?(?:to prevent abuse of free resources|accounts that have not been recharged)\b/i;
+const IN_BAND_QUOTA_NOTICE_MAX_LEN = 600;
+
+export function isInBandQuotaNotice(text: unknown): boolean {
+  const t = (typeof text === 'string' ? text : '').trim();
+  if (t.length === 0 || t.length > IN_BAND_QUOTA_NOTICE_MAX_LEN) return false;
+  return IN_BAND_QUOTA_NOTICE.test(t);
+}
+
 export function isUpstreamClassificationOutput(text: unknown, platform?: string): boolean {
+  if (isInBandQuotaNotice(text)) return true;
   if (!platform || !CLASSIFICATION_RELAY_PLATFORMS.has(platform.toLowerCase())) return false;
   const t = (typeof text === 'string' ? text : '').trim().toLowerCase();
   return t === 'safe' || t === 'unsafe';
@@ -482,11 +576,16 @@ export function isProviderBadRequestError(err: any): boolean {
   if (isProviderDegradedError(err)) return false;
   const status = typeof err?.status === 'number' ? err.status : 0;
   const msg = (err?.message ?? '').toLowerCase();
-  if (status === 400) return msg.includes('api error 400');
+  if (status === 400) return err?.providerRejection === 'upstream' || err?.providerRejection === 'request' || msg.includes('api error 400');
   if (status === 422) return msg.includes('api error 422') || msg.includes('unprocessable entity');
   if (status !== 0) return false;
   return msg.includes('api error 400') || msg.includes('api error 422') || msg.includes('unprocessable entity');
 }
+
+// "limit 8000 input tokens" / "limit of 16,000 input tokens" (#2520), and the
+// per-minute / per-day wording that turns the same phrase into a rate limit.
+export const INPUT_TOKEN_CAP = /\blimit:?\s*(?:of\s+)?([\d,]+)\s+input tokens?\b(?!\s*(?:per\b|\/))/i;
+const INPUT_THROUGHPUT_WORDING = /per (?:minute|min|hour|day)\b|\bi?tp[md]\b|rate.?limit|too many/i;
 
 // A "this request/prompt is too large" rejection. Providers word it very
 // differently and even disagree on the HTTP status:
@@ -537,6 +636,16 @@ export function isContextTooLargeError(err: any): boolean {
     // bucketed as provider_bad_request and the next candidate got the same
     // oversized payload.
     || msg.includes('request is too large')
+    // A relay's free tier: 400 "This request is too long for a free model
+    // (limit 8000 input tokens)" (#2520). The "limit N input tokens" form
+    // names a window only when no throughput wording sits next to it: "limit
+    // 8000 input tokens per minute" is a rate limit, not a size.
+    // The same goes for the advice Groq and Cerebras give: "Please reduce the
+    // length of the messages or completion", with or without "Current length
+    // is 70000 while limit is 65536" behind it.
+    || (!INPUT_THROUGHPUT_WORDING.test(msg)
+      && (msg.includes('request is too long') || msg.includes('reduce the length of the messages')
+        || INPUT_TOKEN_CAP.test(msg)))
     || msg.includes('payload too large')
     || msg.includes('request entity too large')
     || msg.includes('request body too large')
@@ -545,7 +654,37 @@ export function isContextTooLargeError(err: any): boolean {
     // (#873). Its wording matches none of the markers above, so without this it
     // was mis-bucketed as provider_bad_request instead of context_too_large.
     || msg.includes('exceeds max length')
+    // Ollama Cloud 400: "prompt too long; exceeded max context length by N
+    // tokens".
+    || msg.includes('exceeded max context length')
+    // Local servers behind a custom provider. LM Studio: "The number of tokens
+    // to keep from the initial prompt is greater than the context length", or
+    // "Trying to keep the first N tokens when context the overflows" (sic).
+    // vLLM: "The decoder prompt (length N) is longer than the maximum model
+    // length of M", or "the model's context length is only N tokens".
+    || msg.includes('prompt is greater than the context length')
+    || msg.includes('when context the overflows')
+    || msg.includes('longer than the maximum model length')
+    || msg.includes('context length is only')
     || msg.includes('api error 413');
+}
+
+// A size rejection of the HTTP BODY in bytes, not of the prompt in tokens
+// (#2489): a relay's "Request body exceeds 512KB", a gateway's "413 Request
+// Entity Too Large". The model behind it never read the body, so the rejection
+// says nothing about the model's context window; it is a cap of the ENTRANCE
+// (that provider or relay), which refuses the same bytes for every model behind
+// it. Any mention of tokens or a context window means the provider measured the
+// prompt, and the rejection keeps the context-too-large handling it had.
+const BYTE_SIZE_AMOUNT = /\b\d[\d,.]*\s*(?:bytes?|[kmg]i?b)\b/i;
+const BODY_SIZE_WORDING = /request body|body (?:size|exceeds)|payload|request entity|content too large/i;
+export function isBodySizeLimitMessage(message: unknown): boolean {
+  const msg = typeof message === 'string' ? message : '';
+  if (/token|context/i.test(msg)) return false;
+  return BYTE_SIZE_AMOUNT.test(msg) || BODY_SIZE_WORDING.test(msg);
+}
+export function isBodySizeLimitError(err: any): boolean {
+  return isContextTooLargeError(err) && isBodySizeLimitMessage(err?.message);
 }
 
 // A 402 Payment Required / out-of-credits error. Distinct from a transient 429:
@@ -565,7 +704,17 @@ export function isPaymentRequiredError(err: any): boolean {
   const msg = String(err?.message ?? '').toLowerCase();
   if (msg.includes('payment required')
     || msg.includes('insufficient_quota') || msg.includes('insufficient credit')
-    || msg.includes('insufficient balance')) return true;
+    || msg.includes('insufficient balance')
+    // Zhipu code 1113 arrives as a 429 ("余额不足或无可用资源包,请充值。"), and
+    // new-api relays (Agnes) as a 403; the status alone reads as a rate limit
+    // or a model gate, so the 90s bench retried an empty wallet all day.
+    || msg.includes('insufficient user quota') || msg.includes('余额不足')
+    // Same new-api relay family (Agnes) words an empty wallet as
+    // "用户额度不足，剩余额度: ￥0" (still HTTP 403). "余额不足" never matched it,
+    // so the 403 fell through to the transient ladder: every model behind the
+    // broke key was re-probed after ~90s instead of the key being parked for
+    // the day. Observed 2026-12-12 in the freellmapi container log.
+    || msg.includes('额度不足')) return true;
 
   const stated = msg.match(STATED_STATUS);
   const status = typeof err?.status === 'number' ? err.status : Number(stated?.[1] ?? stated?.[2]);
@@ -591,8 +740,23 @@ export function isModelNotFoundError(err: any): boolean {
   // added for #339 (Ollama Cloud "Gone"); prefer the structured status when present.
   if (err?.status === 404 || err?.status === 410) return true;
   const msg = (err?.message ?? '').toLowerCase();
-  return msg.includes('404') || msg.includes('not found') || msg.includes('no endpoints found')
-    || msg.includes('410') || msg.includes('gone')
+  // #2242: the status decides before the wording does. A structured status
+  // wins; a status-less error may still state one ("API error 503: ...").
+  let status = typeof err?.status === 'number' ? err.status : 0;
+  if (status === 0) {
+    const stated = msg.match(STATED_STATUS);
+    if (stated) status = Number(stated[1] ?? stated[2]);
+  }
+  if (status === 404 || status === 410) return true;
+  // The phrases below only count on a 4xx (some providers answer a stale model
+  // with a 400) or when no status is known. A 5xx or a 429 whose body happens
+  // to say "not found" is a provider or rate-limit failure, not a dead model,
+  // and must not skip the whole model (nor feed modelRetirementSignal).
+  if (status !== 0 && (status < 400 || status >= 500 || status === 429)) return false;
+  return (status === 0 && /\b(?:404|410)\b/.test(msg))
+    // No bare 'gone' substring: a 410 Gone is caught by its status above, and
+    // the word alone matched transport errors such as "socket gone".
+    || msg.includes('not found') || msg.includes('no endpoints found')
     // Some aggregators report a removed/stale model with a 400 (not a 404) whose
     // body reads "No model found: <id>", "model not found", "unknown model" or
     // "model does not exist" (#: Routeway 400 "No model found: llama-3.3-70b-instruct:free").
@@ -604,6 +768,8 @@ export function isModelNotFoundError(err: any): boolean {
     || msg.includes('no model found') || msg.includes('model not found')
     || msg.includes('unknown model') || msg.includes('model does not exist')
     || msg.includes('no such model')
+    // ModelScope 400 for a model it still lists but nobody serves (#2595).
+    || msg.includes('has no provider supported')
     // The same verdict with the model id quoted in the middle (#1239: NavyAI
     // 400 "The model 'o3-mini' does not exist or is not supported for chat
     // completions."). The bare "model does not exist" substring above never
@@ -614,7 +780,8 @@ export function isModelNotFoundError(err: any): boolean {
     // "not supported for chat completions" is MODEL-level too: the id is real
     // but this platform cannot serve it on the endpoint we use, and a sibling
     // key would be told the same. Route it out for the request like a 404.
-    || msg.includes('not supported for chat completions');
+    || msg.includes('not supported for chat completions')
+    || (err?.status === 400 && err?.providerRejection === 'model');
 }
 
 
@@ -628,12 +795,134 @@ export function isModelNotFoundError(err: any): boolean {
 // /models probe still passes, so the health checker never demotes the key.
 // Status-gated to 403 (or a status-less message that names one) so provider
 // wording alone can never condemn a healthy key.
+//
+// #2350: the same verdict comes in other words. Google answers a banned AI
+// Studio key with 403 "Permission denied: Consumer 'api_key:...' has been
+// suspended." (CONSUMER_SUSPENDED), relays say "Your API key has been
+// suspended" or "Your organization has been disabled", and Groq answers a
+// restricted organization with a 400 "Organization has been restricted". Read
+// as a model-tier 403 (or a request-shape 400), each request walked the dead
+// key across the platform's models one hop at a time, and counted every hop
+// against the MODEL. A 400 only counts with the strong past-tense verdict
+// ("has been suspended/restricted/..."), so the wording of an ordinary
+// payload rejection can never condemn a key.
+const SUSPENDED_SUBJECT = String.raw`(?:plan|account|subscription|organi[sz]ation|org|(?:api[ _-]?)?key|consumer(?:\s+['"\x60][^'"\x60\s]{1,200}['"\x60])?)`;
+const SUSPENDED_ANY = new RegExp(
+  String.raw`\b${SUSPENDED_SUBJECT}\s+(?:is|has\s+been|was)\s+(?:temporarily\s+|permanently\s+)?(?:disabled|suspended|banned|deactivated)\b` +
+  String.raw`|\bapi[ _-]?key\s+(?:suspended|banned|deactivated)\b`,
+);
+const SUSPENDED_STRONG = new RegExp(
+  String.raw`\b${SUSPENDED_SUBJECT}\s+has\s+been\s+(?:temporarily\s+|permanently\s+)?(?:disabled|suspended|banned|deactivated|restricted|terminated)\b`,
+);
+const SUSPENDED_CODES = /\b(?:consumer_suspended|organization_restricted|account_deactivated|account_suspended)\b/;
+
 export function isAccountSuspendedError(err: any): boolean {
-  const status = typeof err?.status === 'number' ? err.status : 0;
-  const msg = (err?.message ?? '').toLowerCase();
-  if (status !== 403 && !(status === 0 && msg.includes('403'))) return false;
-  return /\b(plan|account|subscription) (is|has been|was) (temporarily )?(disabled|suspended|banned|deactivated)\b/.test(msg)
-    || msg.includes('due to abuse');
+  let status = typeof err?.status === 'number' ? err.status : 0;
+  const msg = String(err?.message ?? '').toLowerCase();
+  if (status === 0) {
+    const stated = msg.match(STATED_STATUS);
+    if (stated) status = Number(stated[1] ?? stated[2]);
+    else if (msg.includes('403')) status = 403;
+  }
+  if (status === 403) {
+    return SUSPENDED_ANY.test(msg) || SUSPENDED_STRONG.test(msg) || SUSPENDED_CODES.test(msg)
+      || msg.includes('due to abuse');
+  }
+  if (status === 400) return SUSPENDED_STRONG.test(msg) || SUSPENDED_CODES.test(msg);
+  return false;
+}
+
+// #2706: a 403 that refuses the ACCOUNT or its PLAN and says why: link a Discord
+// account, verify an e-mail address, add a payment card, buy a plan. Waiting
+// never helps, so it must not end as a 429 with a return time.
+//
+// Judged on status and text alone: the requests that follow during the bench
+// read the text back from the request log (getAccountRefusal in
+// services/ratelimit.ts) and must reach the same verdict. An allowlist on
+// purpose: a 403 worded in another way keeps the handling it had.
+const ACCOUNT_GATE = new RegExp([
+  // Discord (VoidAI, TokenReply), e-mail, phone, identity, card (Aion).
+  String.raw`\bdiscord\b.{0,120}\b(?:link|linked|connect|connected|verify|verified|verification|eligibility|eligible|account)\b`,
+  String.raw`\b(?:link|linked|connect|connected|verify|verified|verification|eligibility|eligible)\b.{0,120}\bdiscord\b`,
+  String.raw`\b(?:account|e-?mail|phone|identity) verification\b|\brequires? (?:\w+ )?verification\b`,
+  String.raw`\bverif(?:y|ied)\b.{0,30}\b(?:account|e-?mail|phone|identity|(?:payment|credit|debit) (?:card|method))\b`,
+  String.raw`\b(?:account|e-?mail(?: address)?|phone(?: number)?|identity) (?:is |has |must |needs? |to |be |been |not )+verified\b`,
+  String.raw`\b(?:add|link|requires?|needs?|without|missing)\b.{0,40}\b(?:(?:payment|credit|debit) (?:card|method)|billing (?:account|details|information))\b`,
+  String.raw`\baccount\b.{0,30}\bat least \d+ (?:days?|weeks?|months?)\b`,
+  String.raw`\b(?:accept|agree to)\b.{0,60}\b(?:terms|licen[cs]e|agreement|conditions)\b`,
+].join('|'));
+const PLAN_NAME = String.raw`(?:plan|tier|subscription|membership|premium|paid|pro|plus)`;
+const PLAN_GATE = new RegExp([
+  // "requires a Plus subscription" (TokenReply), "upgrade to Pro".
+  String.raw`\b(?:requires?|needs?|upgrade)\b.{0,40}\b${PLAN_NAME}\b`,
+  String.raw`\b(?:subscription|membership|paid (?:plan|account|tier|access))\b.{0,20}\b(?:required|needed)\b`,
+  // "for paying callers" (DreamPrompting), "only for premium members".
+  String.raw`\b(?:paying|paid|premium|subscribed) (?:callers?|customers?|users?|members?|accounts?|subscribers?)\b`,
+  // "not available on the free tier", "not included in your plan".
+  String.raw`\b(?:not (?:available|included|supported|accessible|enabled)|unavailable)\b.{0,30}\b(?:plan|tier|subscription)\b`,
+  String.raw`\bsubscribe to\b`,
+].join('|'));
+// A 403 that also says one of these is about something else: a spent allowance
+// or a temporary block (it ends by itself), the caller's region, the content of
+// the request, or an edge block page.
+const NOT_A_REFUSAL = new RegExp([
+  String.raw`\bquota\b|\brate.?limit|too many requests|\bexhausted\b|\bused up\b`,
+  String.raw`\blimits? (?:is |was |has been |have been )?(?:reached|exceeded|hit)\b|\b(?:reached|exceeded|hit)\b.{0,40}\blimits?\b`,
+  String.raw`\btemporar(?:y|ily)\b|\btry again (?:later|in|after)\b|\bretry (?:in|after)\b`,
+  String.raw`\b(?:regions?|country|countries|territory|territories|location|jurisdiction)\b`,
+  String.raw`\bpolic(?:y|ies)\b|\bmoderat|\bflagged\b|\bsafety\b|\bguardrail|\bviolat`,
+  String.raw`<(?:!doctype|html|head|body|title)\b|just a moment|\bcaptcha\b|\bchallenge\b|\bwaf\b`,
+].join('|'));
+
+/** The text of a 403 that may be an account or plan refusal; null for every
+ *  other status and for the 403 families that have their own handling. */
+function refusalCandidateText(err: any): string | null {
+  const msg = String(err?.message ?? '').toLowerCase().replace(/\s+/g, ' ');
+  const stated = msg.match(STATED_STATUS);
+  const statuses = [err?.status, stated && Number(stated[1] ?? stated[2])].filter(s => typeof s === 'number' && s !== 0);
+  if (statuses.length === 0 || statuses.some(s => s !== 403)) return null;
+  if (isKeyAuthError(err) || isPaymentRequiredError(err) || isAccountSuspendedError(err)
+    || isModelNotFoundError(err) || isDailyQuotaExhaustedError(err)) return null;
+  return NOT_A_REFUSAL.test(msg) ? null : msg;
+}
+
+/** The ACCOUNT behind the key has to do something first. Another key is another
+ *  account and may serve the same model. */
+export function isAccountVerificationError(err: any): boolean {
+  const msg = refusalCandidateText(err);
+  return msg !== null && ACCOUNT_GATE.test(msg);
+}
+
+/** The provider refuses the account or its plan and says why (#2706). */
+export function isAccountRefusalError(err: any): boolean {
+  const msg = refusalCandidateText(err);
+  return msg !== null && (ACCOUNT_GATE.test(msg) || PLAN_GATE.test(msg));
+}
+
+// #2271: failures that are evidence about the KEY or its ACCOUNT, never about
+// the model: an empty wallet (402, or the same verdict worded under a 429 or
+// 403), a suspended plan, an invalid credential, an account that is not
+// verified yet (#2706). A sibling key is a different account and may serve the
+// same model fine, so these must stay out of the model's books (the model-level
+// failure window and the scorer penalties).
+// A 403 that forbids the MODEL for this tier is not here: it is model evidence.
+export function isKeyScopedFailure(err: any): boolean {
+  return isPaymentRequiredError(err) || isAccountSuspendedError(err) || isKeyAuthError(err) ||
+    isAccountScopedModelNotFound(err) || isAccountVerificationError(err);
+}
+
+// #2466: Google still serves gemini-2.5-flash-lite to projects that used
+// Gemini 2.5 before, and answers every other project with 404 "This model
+// models/gemini-2.5-flash-lite is no longer available to new users" (its docs:
+// access "requires prior Gemini 2.5 model usage"). The model is not gone: this
+// key's ACCOUNT cannot use it. So the miss is the key's, never a retirement of
+// the model for the whole install (modelRetirementSignal), never a reason to
+// skip the model on sibling keys, and never evidence against the model; the
+// per-key model_not_found streak (#2402) benches the key on that model.
+const ACCOUNT_SCOPED_MODEL_ACCESS = /\bavailable (?:to|for) new (?:users|projects|accounts|customers)\b|\brequires prior\b.{0,80}?\busage\b/;
+
+export function isAccountScopedModelNotFound(err: any): boolean {
+  return isModelNotFoundError(err) && ACCOUNT_SCOPED_MODEL_ACCESS.test(String(err?.message ?? '').toLowerCase());
 }
 
 // A 403 Forbidden returned for a specific model behind an otherwise-valid key.
@@ -642,10 +931,26 @@ export function isAccountSuspendedError(err: any): boolean {
 // rather than trying it again with a sibling key. Distinct from a dead key —
 // validateKey returns false on 401/403, so the health checker disables genuinely
 // forbidden keys; a 403 reaching here is model-not-on-this-tier. See issue #256.
+const STANDALONE_403 = /(?<![\w.])403(?![\w.])/;
+
 export function isModelAccessForbiddenError(err: any): boolean {
-  if (err?.status === 403) return true;
+  let status = typeof err?.status === 'number' ? err.status : 0;
+  if (status === 403) return true;
+  if (status !== 0 && status !== 400 && status !== 401) return false;
+
   const msg = (err?.message ?? '').toLowerCase();
-  if (msg.includes('403') || msg.includes('forbidden')) return true;
+  if (status === 0) {
+    const stated = msg.match(STATED_STATUS);
+    if (stated) {
+      status = Number(stated[1] ?? stated[2]);
+      if (status === 403) return true;
+      if (status !== 400 && status !== 401) return false;
+    } else if (STANDALONE_403.test(msg)) {
+      return true;
+    }
+  }
+
+  if (msg.includes('forbidden')) return true;
   // Not every provider spells "this key may not use this model" as a 403 (issue
   // #618): observed live as a 400 whose body reads "user is not allowed to
   // access model kat-coder-pro-v2.5", and as plan-gate wordings like "action
@@ -656,9 +961,31 @@ export function isModelAccessForbiddenError(err: any): boolean {
   // phrasings that name access/permission to the MODEL. A bare "Bad Request",
   // a generic "Unauthorized" (which isKeyAuthError owns), or a parameter
   // rejection must keep their current classification.
-  const status = typeof err?.status === 'number' ? err.status : 0;
-  if (status !== 0 && status !== 400 && status !== 401) return false;
   return MODEL_ACCESS_DENIED_PHRASES.some(phrase => msg.includes(phrase));
+}
+
+/** True when a 403's text gives no reason at all: "Forbidden", "Access denied",
+ *  the bare status, or nothing (HTTP/2 has no status text). A request id, as
+ *  new-api relays append ("Forbidden. (request id: 2026...)"), is no reason. */
+export function isReasonlessForbiddenText(text: string): boolean {
+  const rest = text.toLowerCase()
+    .replace(/\(?\brequest[ _-]?id\s*[:=]\s*[\w-]+\)?/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+  return /^(?:(?:http|error|status|code|403|forbidden|access (?:denied|forbidden))(?: |$))*$/.test(rest);
+}
+
+/** A 403 with no stated reason ("API error 403: Forbidden"). It may be one
+ *  gated model or a banned key; only a streak across models can tell. Allowlist
+ *  on purpose: any other wording (a model or plan gate, a region, a wallet, an
+ *  edge block page) either has its own handling or is not about the key.
+ *  `forbiddenReason` is set by providerHttpError when the response explained
+ *  itself in a place the message does not show. A stated retry delay means a
+ *  temporary block, not a ban. */
+export function isBareForbiddenError(err: any): boolean {
+  if (err?.status !== 403 || err.forbiddenReason === true || err.retryAfterMs !== undefined) return false;
+  if (isKeyScopedFailure(err)) return false;
+  return isReasonlessForbiddenText(String(err.message ?? '').replace(/^.*?\bAPI error\b/i, ''));
 }
 
 const MODEL_ACCESS_DENIED_PHRASES = [
@@ -729,7 +1056,11 @@ export function modelRetirementSignal(err: any): ModelRetirementConfidence | nul
   // body happens to mention a retirement (an advisory notice, a status-page
   // quote, a message about a DIFFERENT model) disabled a live model on one
   // response. Unmatched here means it falls through and teaches nothing.
-  if (gone || (isModelNotFoundError(err) && END_OF_LIFE_PHRASES.some(phrase => msg.includes(phrase)))) return 'definitive';
+  if (gone) return 'definitive';
+  // "No longer available to new users" (#2466): the model lives on for other
+  // accounts, so it is this key's failure, not a retirement.
+  if (isAccountScopedModelNotFound(err)) return null;
+  if (isModelNotFoundError(err) && END_OF_LIFE_PHRASES.some(phrase => msg.includes(phrase))) return 'definitive';
   if (!isModelNotFoundError(err)) return null;
   return MODEL_GONE_PHRASES.some(phrase => msg.includes(phrase)) ? 'probable' : null;
 }

@@ -3,6 +3,8 @@
 import { getDb, getSetting, setSetting } from '../db/index.js';
 import { isLoopbackOrPrivateUrl } from '../lib/url-guard.js';
 import { parseModelScope, scopeAllows } from '../lib/model-scope.js';
+import { providerTimeoutMs } from '../lib/provider-timeout.js';
+import { INPUT_TOKEN_CAP, isAccountRefusalError, isBodySizeLimitMessage } from '../lib/error-classify.js';
 
 interface Window {
   timestamps: number[];
@@ -39,6 +41,46 @@ function msSinceUtcMidnight(now: number): number {
   return now - new Date(now).setUTCHours(0, 0, 0, 0);
 }
 
+const pacificDate = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Los_Angeles', year: 'numeric', month: 'numeric', day: 'numeric',
+});
+const pacificHour = new Intl.DateTimeFormat('en-US', {
+  timeZone: 'America/Los_Angeles', hour: 'numeric', hourCycle: 'h23',
+});
+
+/** Midnight Pacific on the Pacific date of `now`, plus `dayOffset` days, as
+ *  epoch ms. Gemini daily quotas reset then, DST included (23/25-hour days).
+ *  https://ai.google.dev/gemini-api/docs/rate-limits */
+export function pacificMidnight(now: number, dayOffset = 0): number {
+  const parts = pacificDate.formatToParts(now);
+  const part = (name: string) => Number(parts.find(p => p.type === name)!.value);
+  // 08:00 UTC on that Pacific date is either midnight (PST) or 01:00 (PDT).
+  // Read the offset on that date, not now.
+  const candidate = Date.UTC(part('year'), part('month') - 1, part('day') + dayOffset, 8);
+  return candidate - Number(pacificHour.format(candidate)) * 3_600_000;
+}
+
+/** Width of the per-model daily (rpd/tpd) window. Google resets at midnight
+ *  Pacific, so its window starts there: a sliding 24h kept a model whose 20
+ *  requests were spent at 23:00 PT skipped until about 23:00 the next day,
+ *  with a fresh allowance waiting since midnight. Other providers keep the
+ *  sliding day: their per-model limits are not documented as wall-clock. */
+function dailyWindowMs(platform: string, now: number): number {
+  return platform === 'google' ? now - pacificMidnight(now) : DAY;
+}
+
+/** SQL condition (and its params) for "this rate_limit_usage row is inside its
+ *  platform's current daily window", for grouped scans that read many
+ *  platforms at once. It must match dailyWindowMs: the dashboard badge and the
+ *  routing guardrail read through it, and a sliding day there kept showing a
+ *  Gemini model as spent for hours after Google had reset (#2166). */
+export function dailyWindowSql(now: number): { sql: string; params: number[] } {
+  return {
+    sql: "created_at_ms > CASE WHEN platform = 'google' THEN ? ELSE ? END",
+    params: [now - dailyWindowMs('google', now), now - DAY],
+  };
+}
+
 function withDb<T>(fn: (db: RateLimitDb) => T): T | undefined {
   try {
     return fn(getDb());
@@ -64,46 +106,96 @@ interface Lease {
   keyId: number;
   tokens: number;
   createdAt: number;
+  /** Whether this lease occupies one of the key's concurrency slots. A request
+   *  parked in the key's queue holds a lease but NOT a slot — counting it against
+   *  the cap would make the queue wait on itself. */
+  heldSlot: boolean;
+  /** Set while the request waits for a slot; cleared when it is granted, times out,
+   *  or the route is released before the wait settles. */
+  waiting?: SlotWaiter;
 }
+
+interface SlotWaiter {
+  /** Queue this waiter is parked in (`platform:keyId`). */
+  queue: string;
+  resolve: (granted: boolean) => void;
+  /** The wait itself, so awaiting a parked route twice reads the same outcome instead
+   *  of queueing the same request a second time. */
+  promise: Promise<boolean>;
+  timer?: NodeJS.Timeout;
+}
+
+/** What routing hands a route when its key is at the cap: await this to take the
+ *  request's turn in the key's queue, bounded by `timeoutMs`. */
+export type KeySlotWait = (timeoutMs: number) => Promise<boolean>;
 
 const leases = new Map<number, Lease>();
 let nextLeaseId = 1;
 
 // A lease should always be released explicitly by the fallback loop's finally
-// block. This bound is the backstop for a path that somehow doesn't: without it
-// a single leaked lease would count against a key's concurrency budget forever.
-// Comfortably longer than the per-attempt provider timeout.
-const LEASE_MAX_AGE_MS = 2 * MINUTE;
+// block. Pruning is the backstop for a path that somehow doesn't: without it a
+// single leaked lease would count against a key's concurrency budget forever.
+//
+// The bound has to outlive the request it stands for, not the other way round. A
+// flat two minutes did not: the slow platforms use a 120-second chat timeout and
+// a streaming call keeps running after the response headers arrive, so a live
+// lease was pruned mid-request, a second request saw neither the in-flight lease
+// nor the recorded usage, and both could pass RPM, TPM, the daily cap and the
+// concurrency cap. So the age comes from the platform's own timeout, with a
+// floor and a margin, and a platform configured with no timeout at all
+// (PROVIDER_TIMEOUT_<PLATFORM>=0) is never aged out. The floor is 30 minutes
+// because the timeout read here is the env override or a 120s default, not a
+// provider's built-in value: AMD Radeon is built with a 600s timeout for long
+// reasoning calls, and a stream runs on past that first-byte deadline.
+const LEASE_BACKSTOP_FLOOR_MS = 30 * MINUTE;
+const LEASE_BACKSTOP_MARGIN_MS = 2 * MINUTE;
+const DEFAULT_PROVIDER_TIMEOUT_MS = 120 * 1000;
+
+function leaseMaxAgeMs(platform: string): number {
+  const timeout = providerTimeoutMs(platform, DEFAULT_PROVIDER_TIMEOUT_MS);
+  if (timeout === 0) return Number.POSITIVE_INFINITY;
+  return Math.max(LEASE_BACKSTOP_FLOOR_MS, timeout * 2 + LEASE_BACKSTOP_MARGIN_MS);
+}
 
 function pruneLeases(now: number): void {
   if (leases.size === 0) return;
+  let freed: string[] | undefined;
   for (const [id, lease] of leases) {
-    if (now - lease.createdAt > LEASE_MAX_AGE_MS) leases.delete(id);
+    if (now - lease.createdAt <= leaseMaxAgeMs(lease.platform)) continue;
+    const waiter = lease.waiting;
+    if (waiter) {
+      // The request this lease stands for is gone: end its wait instead of leaving a
+      // promise parked in a queue nothing will ever hand a slot to again.
+      dequeueWaiter(id, waiter.queue);
+      waiter.resolve(false);
+    }
+    if (lease.heldSlot) (freed ??= []).push(`${lease.platform}\u0000${lease.keyId}`);
+    leases.delete(id);
+  }
+  // Slots the aged-out leases held are free now; hand each to the key's longest-waiting
+  // request. Without this a queued request would sit until its own timer ran out while
+  // the key sat below its cap.
+  if (freed) {
+    for (const pair of new Set(freed)) {
+      const [platform, keyId] = pair.split('\u0000');
+      handSlotToNextWaiter(platform, Number(keyId));
+    }
   }
 }
 
 /**
- * Concurrent in-flight requests allowed per key, or null for unlimited.
- *
- * Some free tiers meter concurrency per credential rather than per minute, so
- * parallel streams on one key mostly 429 each other. But most do not, and
- * capping by default would serialise every provider and cost real throughput —
- * so this is opt-in. There is deliberately no built-in per-platform table: the
- * providers that behave this way are not documented well enough to assert a
- * number for them here, and a wrong default is worse than none.
- *
- * `MAX_CONCURRENT_REQUESTS_PER_KEY_<PLATFORM>` sets it for one platform;
- * `MAX_CONCURRENT_REQUESTS_PER_KEY` sets a fallback for all of them.
+ * Ceiling on the per-key concurrency cap the dashboard can store (#2401). The UI
+ * offers a handful of steps; the cap is generous so a hand-written setting is not
+ * silently clamped to it.
  */
-export function getKeyConcurrencyLimit(platform: string): number | null {
-  const raw = process.env[`MAX_CONCURRENT_REQUESTS_PER_KEY_${platform.toUpperCase()}`]
-    ?? process.env.MAX_CONCURRENT_REQUESTS_PER_KEY;
-  if (raw !== undefined && raw.trim() !== '') {
-    const n = Number(raw);
-    if (Number.isInteger(n) && n > 0) return n;
-  }
-  return null;
-}
+export const MAX_CONCURRENCY_PER_KEY_LIMIT = 1000;
+
+/**
+ * Ceiling on how long a request may queue for a slot (#2401). The caller's remaining
+ * time budget usually binds first; this keeps a queue from holding a request for
+ * minutes when a surface declares a very generous timeout.
+ */
+export const MAX_KEY_CONCURRENCY_WAIT_MS = 30_000;
 
 /** Requests this process currently has in flight against one platform+key. */
 export function inFlightForKey(platform: string, keyId: number, now = Date.now()): number {
@@ -115,15 +207,230 @@ export function inFlightForKey(platform: string, keyId: number, now = Date.now()
   return count;
 }
 
-/** False when this key already has its allowed number of requests in the air.
- *  Always true when no cap is configured, which is the default. */
-export function canUseKeyConcurrency(platform: string, keyId: number, now = Date.now()): boolean {
-  const limit = getKeyConcurrencyLimit(platform);
-  if (limit === null) return true;
-  return inFlightForKey(platform, keyId, now) < limit;
+// ── Per-key concurrency cap and queue ────────────────────────────────────────
+// Many relays allow one (or a few) concurrent requests per credential, so parallel
+// streams on one key mostly 429 each other. `maxConcurrencyPerKey` caps how many
+// requests a key may have in the air at once; requests over the cap queue for a slot
+// instead of failing.
+//
+// The queue is per key ("platform:keyId") and hands each freed slot to the
+// longest-waiting request for THAT key, re-checking the cap at the moment of the
+// hand-off. A queued request keeps its lease — so the quota it reserved stays visible
+// to the usage gates — but not a slot: that is what keeps a queue from waiting on a
+// slot the waiter itself is holding.
+
+/** Setting key for the global cap; absent or 0 = unlimited (today's behaviour). */
+export const MAX_CONCURRENCY_KEY = 'routing_max_concurrency_per_key';
+
+/** Setting key for one provider's cap, which wins over the global one. */
+export function platformConcurrencyKey(platform: string): string {
+  return `routing_max_concurrency_per_key_${platform.toLowerCase()}`;
 }
 
-/** Take a lease for an attempt about to be dispatched. Returns the id to release. */
+/** A stored cap: 0 means "explicitly unlimited", a positive integer is the cap, and
+ *  undefined means the setting is absent or unusable, so the next level decides. */
+function readStoredConcurrencyLimit(key: string): number | undefined {
+  let raw: string | undefined;
+  try {
+    raw = getSetting(key);
+  } catch {
+    return undefined; // DB not ready — nothing stored
+  }
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > MAX_CONCURRENCY_PER_KEY_LIMIT) return undefined;
+  return n;
+}
+
+function readEnvConcurrencyLimit(name: string): number | null {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return null;
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= 1 && n <= MAX_CONCURRENCY_PER_KEY_LIMIT ? n : null;
+}
+
+/** Requests a key may have in the air at once, or null for unlimited. A provider's own
+ *  stored value wins, then the global stored value, then the env vars; a stored 0 stops
+ *  the cascade and means unlimited, which is how one provider opts out of a global cap.
+ *
+ *  Read on every check rather than cached: the cap is read from the same table the
+ *  dashboard writes, so a saved setting takes effect on the next route instead of after
+ *  a cache expires, and there is one code path that answers it. */
+export function getKeyConcurrencyPerKey(platform: string): number | null {
+  const forProvider = readStoredConcurrencyLimit(platformConcurrencyKey(platform));
+  if (forProvider !== undefined) return forProvider === 0 ? null : forProvider;
+
+  const global = readStoredConcurrencyLimit(MAX_CONCURRENCY_KEY);
+  if (global !== undefined) return global === 0 ? null : global;
+
+  return readEnvConcurrencyLimit(`MAX_CONCURRENT_REQUESTS_PER_KEY_${platform.toUpperCase()}`)
+    ?? readEnvConcurrencyLimit('MAX_CONCURRENT_REQUESTS_PER_KEY');
+}
+
+/** Leases in the air that OCCUPY one of the key's slots. Queued requests are excluded:
+ *  they hold a lease without a slot, so a queue never waits on a slot its own waiter is
+ *  holding. */
+function heldSlotsForKey(platform: string, keyId: number, now: number): number {
+  pruneLeases(now);
+  let count = 0;
+  for (const lease of leases.values()) {
+    if (lease.heldSlot && lease.platform === platform && lease.keyId === keyId) count++;
+  }
+  return count;
+}
+
+/** FIFO queues of lease ids parked for a slot, keyed "platform:keyId". */
+const slotQueues = new Map<string, number[]>();
+
+const slotQueueKey = (platform: string, keyId: number) => `${platform}:${keyId}`;
+
+/**
+ * True when the key is allowed another request in the air. Always true when no cap is
+ * configured (the default). Non-blocking by design: routing walks the key list with it,
+ * so an at-cap key loses its slot in the walk and a sibling key takes the request,
+ * instead of every stream piling onto the key that happens to be free first.
+ */
+export function canUseKeyConcurrency(platform: string, keyId: number, now = Date.now()): boolean {
+  const limit = getKeyConcurrencyPerKey(platform);
+  if (limit === null) return true;
+  return heldSlotsForKey(platform, keyId, now) < limit;
+}
+
+/**
+ * Decide what routing does with a lease whose key is at the cap: return the function that
+ * takes this request's turn in the key's queue, or undefined when the key has room (or no
+ * cap applies) and the attempt dispatches immediately.
+ *
+ * Called while the key walk is still synchronous, so the lease exists but holds no slot:
+ * queueing is decided, not started. The loop starts the wait with the time the request has
+ * left, and only then dispatches. A queued request still holds its lease, so the quota it
+ * reserved stays visible to the usage gates while it waits.
+ */
+export function queueForKeyConcurrency(
+  leaseId: number,
+  platform: string,
+  keyId: number,
+): KeySlotWait | undefined {
+  const limit = getKeyConcurrencyPerKey(platform);
+  if (limit === null) return undefined;
+  if (heldSlotsForKey(platform, keyId, Date.now()) < limit) {
+    const lease = leases.get(leaseId);
+    if (lease) lease.heldSlot = true;
+    return undefined;
+  }
+  return timeoutMs => waitForKeyConcurrency(leaseId, platform, keyId, timeoutMs);
+}
+
+/**
+ * Take this route's turn in its key's queue. Resolves true when a slot was granted — the
+ * lease holds it from then on — and false when the wait ran out.
+ *
+ * `timeoutMs` is the caller's remaining time budget, decided where the deadline lives
+ * (the fallback loop): queuing must not keep a request alive past the deadline every
+ * surface already enforces, so there is no independent queue timeout. A budget of zero
+ * or less means the caller is already out of time and queues nobody.
+ */
+export function waitForKeyConcurrency(
+  leaseId: number,
+  platform: string,
+  keyId: number,
+  timeoutMs: number,
+): Promise<boolean> {
+  const lease = leases.get(leaseId);
+  if (lease === undefined) return Promise.resolve(false);
+  if (lease.waiting) return lease.waiting.promise; // already queued: same outcome
+  const limit = getKeyConcurrencyPerKey(platform);
+  if (limit === null) {
+    // No cap after all: dispatch at once, holding no slot to count against anything.
+    return Promise.resolve(true);
+  }
+  if (timeoutMs <= 0) return Promise.resolve(false);
+  const budget = Math.min(timeoutMs, MAX_KEY_CONCURRENCY_WAIT_MS);
+
+  // Claim the slot here rather than at selection: selection is synchronous and holds
+  // nothing, so a request that is only a candidate must not consume the capacity of a
+  // key it may never dispatch to.
+  if (heldSlotsForKey(platform, keyId, Date.now()) < limit) {
+    lease.heldSlot = true;
+    return Promise.resolve(true);
+  }
+
+  const queueId = slotQueueKey(platform, keyId);
+  let queue = slotQueues.get(queueId);
+  if (!queue) {
+    queue = [];
+    slotQueues.set(queueId, queue);
+  }
+
+  let resolveWait: (granted: boolean) => void = () => {};
+  const promise = new Promise<boolean>(resolve => { resolveWait = resolve; });
+  let settled = false;
+  const waiter: SlotWaiter = { queue: queueId, resolve: settle, promise };
+  const queuedLease = lease;
+
+  function settle(granted: boolean): void {
+    if (settled) return;
+    settled = true;
+    if (waiter.timer) clearTimeout(waiter.timer);
+    queuedLease.waiting = undefined;
+    if (granted) queuedLease.heldSlot = true;
+    resolveWait(granted);
+  }
+
+  lease.waiting = waiter;
+  queue.push(leaseId);
+  waiter.timer = setTimeout(() => {
+    dequeueWaiter(leaseId, queueId);
+    settle(false);
+  }, budget);
+  if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
+  return promise;
+}
+
+/** Removes a parked waiter from its queue. Safe to call twice. */
+function dequeueWaiter(leaseId: number, queueId: string): void {
+  const queue = slotQueues.get(queueId);
+  if (!queue) return;
+  const idx = queue.indexOf(leaseId);
+  if (idx >= 0) queue.splice(idx, 1);
+  if (queue.length === 0) slotQueues.delete(queueId);
+}
+
+/**
+ * A slot just freed: give it to the longest-waiting request for this key, verifying the
+ * cap again first. A request that needed no waiting can have taken the slot in the
+ * meantime, and one release must not hand the same slot to two waiters.
+ */
+function handSlotToNextWaiter(platform: string, keyId: number): void {
+  const queueId = slotQueueKey(platform, keyId);
+  const queue = slotQueues.get(queueId);
+  if (!queue || queue.length === 0) return;
+  const limit = getKeyConcurrencyPerKey(platform);
+  if (limit === null) return;
+  if (heldSlotsForKey(platform, keyId, Date.now()) >= limit) return;
+  const leaseId = queue[0];
+  const lease = leases.get(leaseId);
+  dequeueWaiter(leaseId, queueId);
+  if (lease === undefined) {
+    // The route was released while queued (client gone / attempt abandoned): the queue
+    // must not stay headed by a waiter that no longer exists.
+    handSlotToNextWaiter(platform, keyId);
+    return;
+  }
+  const waiter = lease.waiting;
+  if (waiter) {
+    lease.waiting = undefined;
+    waiter.resolve(true);
+  } else {
+    lease.heldSlot = true;
+  }
+}
+
+/** Take a lease for an attempt about to be dispatched. Returns the id to release.
+ *  The lease counts against the provisional usage gates immediately; it occupies one of
+ *  the key's concurrency slots only once `queueForKeyConcurrency` (or the wait it returns)
+ *  grants one, so a candidate that never dispatches — or one parked in the queue — cannot
+ *  short the key. */
 export function acquireLease(
   platform: string,
   modelId: string,
@@ -133,19 +440,41 @@ export function acquireLease(
 ): number {
   pruneLeases(now);
   const id = nextLeaseId++;
-  leases.set(id, { platform, modelId, keyId, tokens, createdAt: now });
+  leases.set(id, { platform, modelId, keyId, tokens, createdAt: now, heldSlot: false });
   return id;
 }
 
-/** Release a lease. Idempotent, so a double release from overlapping cleanup
- *  paths is harmless. */
+/** Release a lease: free the slot it held and hand that slot to the key's longest-waiting
+ *  request. Idempotent, so overlapping cleanup paths cannot double-free. */
 export function releaseLease(leaseId: number): void {
+  const lease = leases.get(leaseId);
+  if (lease === undefined) return;
+  const waiter = lease.waiting;
+  lease.waiting = undefined;
+  if (waiter) {
+    // Released while parked: the route is gone, so its wait ends now rather than running
+    // out at the end of its budget, and the queue drops it instead of handing the slot
+    // to a waiter nobody is waiting for.
+    dequeueWaiter(leaseId, waiter.queue);
+    waiter.resolve(false);
+  }
+  const heldSlot = lease.heldSlot;
   leases.delete(leaseId);
+  if (heldSlot) handSlotToNextWaiter(lease.platform, lease.keyId);
 }
 
-/** Test seam: drop all leases. */
+/** Test seam: drop all leases, queued waiters and slot timers. */
 export function resetLeases(): void {
+  for (const lease of leases.values()) {
+    const waiter = lease.waiting;
+    if (waiter) {
+      waiter.resolve(false);
+      if (waiter.timer) clearTimeout(waiter.timer);
+    }
+  }
   leases.clear();
+  slotQueues.clear();
+  nextLeaseId = 1;
 }
 
 // ── Provisional usage ─────────────────────────────────────────────────────────
@@ -325,7 +654,7 @@ export function canMakeRequest(
   }
 
   if (limits.rpd !== null) {
-    if (requestCount(platform, modelId, keyId, DAY, now) + inFlight >= limits.rpd) return false;
+    if (requestCount(platform, modelId, keyId, dailyWindowMs(platform, now), now) + inFlight >= limits.rpd) return false;
   }
 
   return true;
@@ -348,7 +677,7 @@ export function canUseTokens(
   }
 
   if (limits.tpd !== null) {
-    const used = tokenCount(platform, modelId, keyId, DAY, now);
+    const used = tokenCount(platform, modelId, keyId, dailyWindowMs(platform, now), now);
     if (used + inFlight + estimatedTokens > limits.tpd) return false;
   }
 
@@ -409,18 +738,20 @@ function buildWindowUsageSnapshot(now: number): WindowUsageSnapshot | null {
   return withDb(db => {
     // One grouped scan replaces four counts per model × key. Same windows the
     // gates above enforce: a sliding minute for rpm/tpm, a sliding day for
-    // rpd/tpd. Rows older than a day are pruned on write, but the WHERE keeps
-    // this correct even when a prune has not run yet.
+    // rpd/tpd (from midnight Pacific for Google, see dailyWindowMs). Rows
+    // older than a day are pruned on write, but the WHERE keeps this correct
+    // even when a prune has not run yet.
+    const day = dailyWindowSql(now);
     const rows = db.prepare(`
       SELECT platform, model_id, key_id,
              SUM(CASE WHEN kind = 'request' AND created_at_ms > ? THEN 1 ELSE 0 END) AS rpm_used,
-             SUM(CASE WHEN kind = 'request' THEN 1 ELSE 0 END) AS rpd_used,
+             SUM(CASE WHEN kind = 'request' AND ${day.sql} THEN 1 ELSE 0 END) AS rpd_used,
              SUM(CASE WHEN kind = 'tokens' AND created_at_ms > ? THEN tokens ELSE 0 END) AS tpm_used,
-             SUM(CASE WHEN kind = 'tokens' THEN tokens ELSE 0 END) AS tpd_used
+             SUM(CASE WHEN kind = 'tokens' AND ${day.sql} THEN tokens ELSE 0 END) AS tpd_used
         FROM rate_limit_usage
        WHERE created_at_ms > ?
        GROUP BY platform, model_id, key_id
-    `).all(now - MINUTE, now - MINUTE, now - DAY) as Array<{
+    `).all(now - MINUTE, ...day.params, now - MINUTE, ...day.params, now - DAY) as Array<{
       platform: string; model_id: string; key_id: number;
       rpm_used: number; rpd_used: number; tpm_used: number; tpd_used: number;
     }>;
@@ -565,12 +896,17 @@ const DEFAULT_PROVIDER_DAILY_REQUEST_CAPS: Record<string, number> = {
   // ≈ 125 requests/day. 100 leaves margin for validation probes and for drift
   // between our ledger and the provider's own daily boundary (#581).
   modelscope: 100,
+  // The international site publishes the same credits and prices (2026-12-27).
+  modelscopeintl: 100,
   // Requesty's free tier is 200 requests/day per account, shared by every free
   // model (requesty.ai/free-models, no card). The catalog rows each carry
   // rpd 200, so without this gate the router could spend 200 per model. 180
   // leaves the same margin as ModelScope for cooldown probes and drift from
   // Requesty's own daily reset.
   requesty: 180,
+  // NagaAI: every :free model, chat and speech, shares 100 requests/day per
+  // account. 90 leaves the same kind of margin.
+  nagaai: 90,
 };
 
 const DEFAULT_PROVIDER_DAILY_TOKEN_CAPS: Record<string, number> = {
@@ -591,9 +927,32 @@ const DEFAULT_PROVIDER_MINUTE_REQUEST_CAPS: Record<string, number> = {
   // APINex Free: 5 requests/minute per key shared across every model
   // (apinex.bond/api/public/rate-limits `rpmFree`), not 5 per model.
   apinex: 5,
+  // Gonka Broker: `settings.maxRpm` from /test-auth on a free key (2026-12-25),
+  // shared by chat and embeddings.
+  gonkabroker: 6,
+  // NagaAI: every :free model shares 10 requests/minute per account.
+  nagaai: 10,
 };
 
-export function getProviderDailyRequestCap(platform: string): number | null {
+function readKeyDailyCap(keyId: number, column: 'daily_request_cap' | 'daily_token_cap'): number | null | undefined {
+  return withDb(db => {
+    try {
+      const row = db.prepare(`SELECT ${column} AS cap FROM api_keys WHERE id = ?`).get(keyId) as { cap: number } | undefined;
+      if (!row) return undefined;
+      // 0 = no per-key override; fall back to platform env/default.
+      if (!Number.isFinite(row.cap) || row.cap <= 0) return undefined;
+      return row.cap;
+    } catch {
+      return undefined;
+    }
+  });
+}
+
+export function getProviderDailyRequestCap(platform: string, keyId?: number): number | null {
+  if (keyId != null) {
+    const override = readKeyDailyCap(keyId, 'daily_request_cap');
+    if (override !== undefined) return override;
+  }
   const raw = process.env[`PROVIDER_DAILY_REQUEST_CAP_${platform.toUpperCase()}`];
   if (raw !== undefined && raw.trim() !== '') {
     const n = Number(raw);
@@ -613,7 +972,11 @@ export function getProviderMinuteRequestCap(platform: string): number | null {
   return DEFAULT_PROVIDER_MINUTE_REQUEST_CAPS[platform] ?? null;
 }
 
-export function getProviderDailyTokenCap(platform: string): number | null {
+export function getProviderDailyTokenCap(platform: string, keyId?: number): number | null {
+  if (keyId != null) {
+    const override = readKeyDailyCap(keyId, 'daily_token_cap');
+    if (override !== undefined) return override;
+  }
   const raw = process.env[`PROVIDER_DAILY_TOKEN_CAP_${platform.toUpperCase()}`];
   if (raw !== undefined && raw.trim() !== '') {
     const n = Number(raw);
@@ -664,7 +1027,7 @@ export function providerDailyRequestCount(platform: string, keyId: number, now =
 // False when this provider account+key has hit its shared daily request cap, so
 // the router skips every model on that provider for this key until UTC-ish reset.
 export function canUseProvider(platform: string, keyId: number, now = Date.now()): boolean {
-  const cap = getProviderDailyRequestCap(platform);
+  const cap = getProviderDailyRequestCap(platform, keyId);
   if (cap === null) return true;
   const used = providerDailyRequestCount(platform, keyId, now) + provisionalProviderRequests(platform, keyId, now);
   return used < cap;
@@ -723,11 +1086,11 @@ function getProviderTokenMultiplier(platform: string, modelId: string, dailyCap:
   }) ?? 1;
 }
 
-function providerBilledTokens(platform: string, modelId: string, rawTokens: number): number {
+function providerBilledTokens(platform: string, modelId: string, rawTokens: number, dailyCap?: number | null): number {
   if (rawTokens <= 0) return 0;
-  const dailyCap = getProviderDailyTokenCap(platform);
-  if (dailyCap === null) return rawTokens;
-  const multiplier = getProviderTokenMultiplier(platform, modelId, dailyCap);
+  const cap = dailyCap === undefined ? getProviderDailyTokenCap(platform) : dailyCap;
+  if (cap === null) return rawTokens;
+  const multiplier = getProviderTokenMultiplier(platform, modelId, cap);
   return Math.ceil(rawTokens * multiplier);
 }
 
@@ -737,7 +1100,7 @@ function sumPersistedProviderTokens(
   windowMs: number,
   now: number,
 ): number | undefined {
-  const dailyCap = getProviderDailyTokenCap(platform);
+  const dailyCap = getProviderDailyTokenCap(platform, keyId);
   if (dailyCap === null) return 0;
 
   return withDb(db => {
@@ -766,6 +1129,7 @@ export function providerDailyTokenCount(platform: string, keyId: number, now = D
   const persisted = sumPersistedProviderTokens(platform, keyId, windowMs, now);
   if (persisted !== undefined) return persisted;
 
+  const cap = getProviderDailyTokenCap(platform, keyId);
   let total = 0;
   const suffix = `:${keyId}:tpd`;
   for (const [key, w] of windows) {
@@ -776,7 +1140,7 @@ export function providerDailyTokenCount(platform: string, keyId: number, now = D
     const raw = w.tokenTimestamps
       .filter(t => t.ts > now - windowMs)
       .reduce((sum, t) => sum + t.tokens, 0);
-    total += providerBilledTokens(platform, modelId, raw);
+    total += providerBilledTokens(platform, modelId, raw, cap);
   }
   return total;
 }
@@ -788,11 +1152,11 @@ export function canUseProviderTokens(
   estimatedTokens: number,
   now = Date.now(),
 ): boolean {
-  const cap = getProviderDailyTokenCap(platform);
+  const cap = getProviderDailyTokenCap(platform, keyId);
   if (cap === null) return true;
   const used = providerDailyTokenCount(platform, keyId, now)
-    + providerBilledTokens(platform, modelId, provisionalProviderTokens(platform, keyId, now));
-  return used + providerBilledTokens(platform, modelId, estimatedTokens) <= cap;
+    + providerBilledTokens(platform, modelId, provisionalProviderTokens(platform, keyId, now), cap);
+  return used + providerBilledTokens(platform, modelId, estimatedTokens, cap) <= cap;
 }
 
 // ── Degraded-mode memory windows ─────────────────────────────────────────────
@@ -861,7 +1225,9 @@ const cooldowns = new Map<string, number>(); // key -> expiry timestamp
 //                     no evidence the account was topped up, so never probed.
 //   'tier'          — 403 model-not-on-tier. Same reasoning: the key validates
 //                     fine while the model stays gated, so never probed.
-export type CooldownSource = 'heuristic' | 'authoritative' | 'credit' | 'tier';
+//   'checkin'       — APINex daily website check-in. Operator-resumable, but
+//                     never allowed to overwrite a provider-confirmed hold.
+export type CooldownSource = 'heuristic' | 'authoritative' | 'credit' | 'tier' | 'checkin';
 
 // Escalating cooldown: track hits per key over a rolling 24h window so a
 // daily-quota exhaustion (OpenRouter free: 50/day, Cohere free: 33/day, etc.)
@@ -884,16 +1250,75 @@ const COOLDOWN_DURATIONS = [
   DAY,          // 4th and beyond
 ];
 
-// ── Operator ceiling on automatic cooldowns (#952, #1049) ────────────────────
-// The ladder above and the day-long 402/403 benches below assume a provider
-// whose failures mean what they say. Relay endpoints often don't: a "busy" or
-// "insufficient balance" blip clears in minutes, yet a handful of them per key
-// walked every key+model pair of a pool onto a 24h bench with no way back but
-// the per-key reset button. `routing_cooldown_ceiling_ms` caps how long OUR
-// guesses may bench a route. It never shortens a provider-stated retry time
-// (Retry-After, daily-quota reset): those are facts, and re-hammering a
-// provider that told us when to come back would only burn quota. Unset =
-// unchanged behaviour (the ladder tops out at a day).
+/** The stored cap: the global one, or one provider's when `platform` is given. Reports
+ *  only what was saved — unlike `getKeyConcurrencyPerKey` it never resolves the cascade
+ *  or falls back to the env vars — so `null` means "no override stored". A stored 0
+ *  (unlimited for that provider) reads back as 0. */
+export function getMaxConcurrencyPerKey(platform?: string): number | null {
+  const key = platform ? platformConcurrencyKey(platform) : MAX_CONCURRENCY_KEY;
+  let raw: string | undefined;
+  try {
+    raw = getSetting(key);
+  } catch {
+    return null; // DB not ready — nothing to show
+  }
+  if (raw === undefined || raw.trim() === '') return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > MAX_CONCURRENCY_PER_KEY_LIMIT) return null;
+  return n;
+}
+
+/** Every provider that overrides the global cap, as `platform -> cap`. Read straight
+ *  from the settings table so the dashboard list and the routing decision cannot drift
+ *  apart into two different pictures of the same config. */
+export function listMaxConcurrencyPerKeyOverrides(): Record<string, number> {
+  const prefix = `${MAX_CONCURRENCY_KEY}_`;
+  // LIKE treats `_` as a single-character wildcard, so the setting name is escaped to
+  // match itself: without it the global key would also be reported as an override.
+  const pattern = `${prefix.replace(/_/g, '\\_')}%`;
+  let rows: { key: string; value: string }[];
+  try {
+    rows = getDb().prepare("SELECT key, value FROM settings WHERE key LIKE ? ESCAPE '\\'")
+      .all(pattern) as { key: string; value: string }[];
+  } catch {
+    return {};
+  }
+  const overrides: Record<string, number> = {};
+  for (const row of rows) {
+    const platform = row.key.slice(prefix.length);
+    if (!platform) continue;
+    const n = Number(row.value);
+    if (Number.isInteger(n) && n >= 0 && n <= MAX_CONCURRENCY_PER_KEY_LIMIT) overrides[platform] = n;
+  }
+  return overrides;
+}
+
+/** Stores the cap — globally, or for one provider. `null` removes the stored value so
+ *  the next level (global setting, then env) decides; `0` is stored as an explicit
+ *  "unlimited", which is how one provider opts out of a global cap. */
+export function setMaxConcurrencyPerKey(value: number | null, platform?: string): void {
+  const db = getDb();
+  const key = platform ? platformConcurrencyKey(platform) : MAX_CONCURRENCY_KEY;
+  if (value === null) {
+    db.prepare('DELETE FROM settings WHERE key = ?').run(key);
+    return;
+  }
+  if (!Number.isInteger(value) || value < 0 || value > MAX_CONCURRENCY_PER_KEY_LIMIT) {
+    throw new Error(`max concurrency per key must be an integer between 0 and ${MAX_CONCURRENCY_PER_KEY_LIMIT}`);
+  }
+  setSetting(key, String(value));
+}
+// The ladder above assumes a provider whose 429s mean what they say. Relay
+// endpoints often don't: a "busy" blip clears in minutes, yet a handful of them
+// per key walked every key+model pair of a pool onto a 24h bench with no way
+// back but the per-key reset button. `routing_cooldown_ceiling_ms` caps how
+// long OUR rate-limit guesses may bench a route. It never shortens a
+// provider-stated retry time (Retry-After, daily-quota reset): those are facts,
+// and re-hammering a provider that told us when to come back would only burn
+// quota. Nor does it shorten the terminal 402/403 benches below (#2400): out of
+// credits or off-tier needs a top-up or a plan change, and a 10-minute cap had
+// such a key retried about 144 times a day. Unset = unchanged behaviour (the
+// ladder tops out at a day).
 export const COOLDOWN_CEILING_KEY = 'routing_cooldown_ceiling_ms';
 export const MIN_COOLDOWN_CEILING_MS = MINUTE;
 export const MAX_COOLDOWN_CEILING_MS = DAY;
@@ -922,7 +1347,8 @@ export function setCooldownCeilingMs(value: number | null): void {
   setSetting(COOLDOWN_CEILING_KEY, String(value));
 }
 
-/** Apply the operator ceiling to one of OUR heuristic bench durations. */
+/** Apply the operator ceiling to one of OUR heuristic rate-limit bench
+ *  durations. Not for the terminal 402/403 benches (#2400). */
 export function capCooldownMs(durationMs: number): number {
   const ceiling = getCooldownCeilingMs();
   return ceiling === null ? durationMs : Math.min(durationMs, ceiling);
@@ -963,9 +1389,10 @@ const UNKNOWN_LIMIT_MAX_COOLDOWN_MS = 10 * MINUTE;
 // on the next 402 after expiry if still unpaid; a restart re-benches on first hit.
 export const PAYMENT_REQUIRED_COOLDOWN_MS = DAY;
 
-/** The 402 bench with the operator ceiling applied (#952). */
+/** The 402 bench. The operator ceiling does not apply (#2400): it bounds
+ *  rate-limit guesses, and an empty balance will not refill in minutes. */
 export function getPaymentRequiredCooldownMs(): number {
-  return capCooldownMs(PAYMENT_REQUIRED_COOLDOWN_MS);
+  return PAYMENT_REQUIRED_COOLDOWN_MS;
 }
 
 // Long cooldown for a 403 Forbidden on a key that already passed validateKey
@@ -976,9 +1403,10 @@ export function getPaymentRequiredCooldownMs(): number {
 // the router fail over to a model the key can actually serve. See issue #256.
 export const MODEL_FORBIDDEN_COOLDOWN_MS = DAY;
 
-/** The 403 tier bench with the operator ceiling applied (#952). */
+/** The 403 tier bench. Like the 402 bench, not capped by the operator
+ *  ceiling (#2400): a key's tier does not change within minutes. */
 export function getModelForbiddenCooldownMs(): number {
-  return capCooldownMs(MODEL_FORBIDDEN_COOLDOWN_MS);
+  return MODEL_FORBIDDEN_COOLDOWN_MS;
 }
 
 // When RPD/TPD limits are NULL (provider's published daily quota is unknown or
@@ -1130,9 +1558,9 @@ export function getCooldownDecisionForLimit(
   const quotaSignal = opts?.quotaSignal ?? true;
   const now = Date.now();
   const rpdExhausted =
-    limits.rpd !== null && requestCount(platform, modelId, keyId, DAY, now) >= limits.rpd;
+    limits.rpd !== null && requestCount(platform, modelId, keyId, dailyWindowMs(platform, now), now) >= limits.rpd;
   const tpdExhausted =
-    limits.tpd !== null && tokenCount(platform, modelId, keyId, DAY, now) >= limits.tpd;
+    limits.tpd !== null && tokenCount(platform, modelId, keyId, dailyWindowMs(platform, now), now) >= limits.tpd;
   // No daily quota published → use repeated-429 heuristic: 2+ 429s in the
   // last hour is treated as effectively daily-exhausted. This unsticks
   // providers that publish no daily cap (ollama, cloudflare, etc.) from the
@@ -1158,6 +1586,12 @@ export function getCooldownDecisionForLimit(
     base = getNextCooldownDuration(platform, modelId, keyId);
     // Guessed exhaustion (no published RPD/TPD) never benches past the cap.
     if (!dailyExhausted) base = Math.min(base, UNKNOWN_LIMIT_MAX_COOLDOWN_MS);
+    // Google's day ends at midnight Pacific, a documented reset. A few 429s at
+    // the cap climb the ladder to 24h, which kept a model paused for hours
+    // after its fresh allowance arrived, so the pause ends at the reset.
+    else if (platform === 'google') {
+      base = Math.min(base, Math.max(pacificMidnight(now, 1) - now, TRANSIENT_COOLDOWN_MS));
+    }
   }
   // Honor an upstream Retry-After as a floor: never bench shorter than our own
   // heuristic, but extend (capped at a day) when the provider explicitly asks
@@ -1192,16 +1626,30 @@ function persistCooldown(
   expiresAtMs: number,
   source: CooldownSource,
   setAtMs: number,
-) {
-  withDb(db => {
-    db.prepare(`
+): boolean | undefined {
+  // Same shape as the check-in guard. An expired row is free to replace. An
+  // unexpired row is replaced only when the new bench is at least as long, and
+  // a heuristic guess must not take over authoritative, credit or tier
+  // provenance (#1877). A missing row is not a hold: callers that delete the
+  // row (and the check-in path, which has its own statement) still insert.
+  return withDb(db => {
+    const result = db.prepare(`
       INSERT INTO rate_limit_cooldowns (platform, model_id, key_id, expires_at_ms, source, set_at_ms)
       VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(platform, model_id, key_id)
-      DO UPDATE SET expires_at_ms = excluded.expires_at_ms,
-                    source = excluded.source,
-                    set_at_ms = excluded.set_at_ms
+      ON CONFLICT(platform, model_id, key_id) DO UPDATE SET
+        expires_at_ms = excluded.expires_at_ms,
+        source = excluded.source,
+        set_at_ms = excluded.set_at_ms
+      WHERE rate_limit_cooldowns.expires_at_ms <= excluded.set_at_ms
+         OR (
+           excluded.expires_at_ms >= rate_limit_cooldowns.expires_at_ms
+           AND (
+             excluded.source != 'heuristic'
+             OR rate_limit_cooldowns.source IN ('heuristic', 'checkin')
+           )
+         )
     `).run(platform, modelId, keyId, expiresAtMs, source, setAtMs);
+    return Number(result.changes ?? 0) > 0;
   });
 }
 
@@ -1249,8 +1697,48 @@ export function setCooldown(
   const key = `${platform}:${modelId}:${keyId}:cooldown`;
   const now = Date.now();
   const expiresAtMs = now + durationMs;
-  cooldowns.set(key, expiresAtMs);
-  persistCooldown(platform, modelId, keyId, expiresAtMs, source, now);
+  if (source === 'checkin') {
+    // The account-wide check-in bench also visits sibling routes that may
+    // already have real credit, tier or Retry-After holds. Preserve their
+    // provenance AND expiry, otherwise "Resume key" would clear those facts.
+    // Write and check atomically; if persistence fails, do not relabel an
+    // in-memory hold whose source we cannot establish.
+    const written = withDb(db => db.transaction(() => {
+      const stored = db.prepare(`
+        SELECT 1 FROM rate_limit_cooldowns
+         WHERE platform = ? AND model_id = ? AND key_id = ?
+      `).get(platform, modelId, keyId);
+      if (!stored && (cooldowns.get(key) ?? 0) > now) return false;
+      const result = db.prepare(`
+        INSERT INTO rate_limit_cooldowns (platform, model_id, key_id, expires_at_ms, source, set_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(platform, model_id, key_id) DO UPDATE SET
+          expires_at_ms = excluded.expires_at_ms,
+          source = excluded.source,
+          set_at_ms = excluded.set_at_ms
+        WHERE rate_limit_cooldowns.expires_at_ms <= excluded.set_at_ms
+           OR rate_limit_cooldowns.source IN ('heuristic', 'checkin')
+      `).run(platform, modelId, keyId, expiresAtMs, source, now);
+      return Number(result.changes ?? 0) > 0;
+    })());
+    if (written) cooldowns.set(key, expiresAtMs);
+    return;
+  }
+  // Never shorten an unexpired bench, and never let a heuristic guess replace
+  // an authoritative, credit or tier hold (#1877). Update memory only when
+  // the row accepted the write. If the database is down, keep any longer
+  // in-memory hold and do not let a heuristic relabel it; a fresh bench with
+  // nothing held still lands in memory so routing backs off without the row.
+  const written = persistCooldown(platform, modelId, keyId, expiresAtMs, source, now);
+  if (written) {
+    cooldowns.set(key, expiresAtMs);
+    return;
+  }
+  if (written === undefined) {
+    const current = cooldowns.get(key) ?? 0;
+    if (current > now && (expiresAtMs <= current || source === 'heuristic')) return;
+    cooldowns.set(key, expiresAtMs);
+  }
 }
 
 export function isOnCooldown(platform: string, modelId: string, keyId: number): boolean {
@@ -1276,7 +1764,55 @@ export function isOnCooldown(platform: string, modelId: string, keyId: number): 
   return true;
 }
 
+/** Why an active model/key is benched. Used only after the existing cooldown gate rejects a route. */
+export function getCooldownSource(platform: string, modelId: string, keyId: number): CooldownSource | null {
+  return withDb(db => {
+    const row = db.prepare(`
+      SELECT source FROM rate_limit_cooldowns
+       WHERE platform = ? AND model_id = ? AND key_id = ? AND expires_at_ms > ?
+    `).get(platform, modelId, keyId, Date.now()) as { source: CooldownSource } | undefined;
+    return row?.source ?? null;
+  }) ?? null;
+}
+
+// How far around the start of a bench its request-log row is looked for. The row
+// is written just before the bench, in the same tick; created_at has whole
+// seconds, and a slow disk may put a moment between the two.
+const REFUSAL_LOG_BEFORE_MS = 10_000;
+const REFUSAL_LOG_AFTER_MS = 1_000;
+
+/**
+ * The provider's own words when an active bench stands for a refused account or
+ * plan (#2706), else null. No request is sent while the bench lasts, so the
+ * reason comes from the request-log row of the failure that set it: that row is
+ * persisted like the bench is, and already redacted. When the row is gone
+ * (pruned), the bench reads as an ordinary cooldown.
+ */
+export function getAccountRefusal(platform: string, modelId: string, keyId: number, now = Date.now()): string | null {
+  return withDb(db => {
+    const bench = db.prepare(`
+      SELECT set_at_ms FROM rate_limit_cooldowns
+       WHERE platform = ? AND model_id = ? AND key_id = ? AND expires_at_ms > ? AND source = 'tier'
+    `).get(platform, modelId, keyId, now) as { set_at_ms: number | null } | undefined;
+    if (bench?.set_at_ms == null) return null;
+    const logTime = (ms: number) => new Date(ms).toISOString().slice(0, 19).replace('T', ' ');
+    // The unary + keeps SQLite on the created_at index: the window is a few
+    // rows, a key's or a platform's whole history is not.
+    const rows = db.prepare(`
+      SELECT error FROM requests
+       WHERE created_at BETWEEN ? AND ?
+         AND +platform = ? AND model_id = ? AND +key_id = ? AND status = 'error'
+       ORDER BY id DESC
+    `).all(
+      logTime(bench.set_at_ms - REFUSAL_LOG_BEFORE_MS), logTime(bench.set_at_ms + REFUSAL_LOG_AFTER_MS),
+      platform, modelId, keyId,
+    ) as { error: string | null }[];
+    return rows.find(row => isAccountRefusalError({ status: 403, message: row.error }))?.error ?? null;
+  }) ?? null;
+}
+
 export interface ActiveCooldown {
+  source: CooldownSource;
   platform: string;
   modelId: string;
   keyId: number;
@@ -1302,16 +1838,17 @@ export function getActiveCooldownsForKeys(
 
   const placeholders = unique.map(() => '?').join(', ');
   const rows = withDb(db => db.prepare(`
-    SELECT platform, model_id, key_id, expires_at_ms
+    SELECT platform, model_id, key_id, expires_at_ms, source
       FROM rate_limit_cooldowns
      WHERE expires_at_ms > ?
        AND key_id IN (${placeholders})
      ORDER BY expires_at_ms ASC
-  `).all(now, ...unique) as { platform: string; model_id: string; key_id: number; expires_at_ms: number }[]) ?? [];
+  `).all(now, ...unique) as { platform: string; model_id: string; key_id: number; expires_at_ms: number; source: CooldownSource }[]) ?? [];
 
   for (const row of rows) {
     const list = grouped.get(row.key_id) ?? [];
     list.push({
+      source: row.source,
       platform: row.platform,
       modelId: row.model_id,
       keyId: row.key_id,
@@ -1351,6 +1888,38 @@ export function clearCooldownsForKey(keyId: number): number {
   }
 
   return Math.max(cleared, memoryCleared);
+}
+
+/**
+ * Remove only APINex daily website-check-in cooldowns for a key.
+ * The existing all-sources clear remains available to operators; this scoped
+ * recovery must not lift credit, tier, or provider-confirmed rate limits.
+ * Read the persisted source before touching in-memory state, so an unknown
+ * source is never cleared optimistically when the database is unavailable.
+ */
+export function clearApinexCheckinCooldownsForKey(keyId: number): number {
+  if (!Number.isInteger(keyId)) return 0;
+
+  const removed = withDb(db => db.transaction(() => {
+    const rows = db.prepare(`
+      SELECT model_id FROM rate_limit_cooldowns
+       WHERE platform = 'apinex' AND key_id = ? AND source = 'checkin'
+    `).all(keyId) as { model_id: string }[];
+
+    const result = db.prepare(`
+      DELETE FROM rate_limit_cooldowns
+       WHERE platform = 'apinex' AND key_id = ? AND source = 'checkin'
+    `).run(keyId);
+    return { modelIds: rows.map(row => row.model_id), count: Number(result.changes ?? 0) };
+  })());
+
+  if (!removed) return 0;
+  for (const modelId of removed.modelIds) {
+    const key = `apinex:${modelId}:${keyId}`;
+    cooldowns.delete(`${key}:cooldown`);
+    cooldownHits.delete(key);
+  }
+  return removed.count;
 }
 
 /**
@@ -1440,6 +2009,118 @@ export function getSoonestCooldownExpiry(now = Date.now()): number | null {
   }) ?? null;
 }
 
+export interface PausedKeysSummary {
+  pausedKeyCount: number;
+  soonestResumeAtMs: number | null;
+  /** True when 0 or 1 keys are paused, or every paused key returns in the same minute. */
+  allReturnSameMinute: boolean;
+}
+
+/**
+ * Count distinct enabled keys currently paused by active rate-limit cooldowns
+ * (excluding APINex website check-in benches) and find when the first one comes
+ * back, plus whether all paused keys return in the same minute. Keeps synthetic
+ * unit-test cooldown rows (whose key_id is not in api_keys) countable via the
+ * LEFT JOIN.
+ */
+export function getPausedKeysSummary(
+  now = Date.now(),
+  filter?: { platform?: string; modelId?: string; keyIds?: readonly number[] },
+): PausedKeysSummary {
+  const keyIds = filter?.keyIds
+    ? [...new Set(filter.keyIds.filter(id => Number.isInteger(id)))]
+    : null;
+  if (keyIds && keyIds.length === 0) {
+    return { pausedKeyCount: 0, soonestResumeAtMs: null, allReturnSameMinute: true };
+  }
+
+  return withDb(db => {
+    const clauses: string[] = [
+      'c.expires_at_ms > ?',
+      "c.source != 'checkin'",
+      "(k.id IS NULL OR (k.enabled = 1 AND k.status IN ('healthy', 'unknown')))",
+    ];
+    const params: unknown[] = [now];
+    if (filter?.platform) {
+      clauses.push('c.platform = ?');
+      params.push(filter.platform);
+    }
+    if (filter?.modelId) {
+      clauses.push('c.model_id = ?');
+      params.push(filter.modelId);
+    }
+    if (keyIds) {
+      clauses.push(`c.key_id IN (${keyIds.map(() => '?').join(', ')})`);
+      params.push(...keyIds);
+    }
+
+    const row = db.prepare(`
+      SELECT COUNT(*) AS paused_keys,
+             MIN(key_soonest) AS soonest,
+             MAX(key_soonest) AS latest
+        FROM (
+          SELECT c.key_id, MIN(c.expires_at_ms) AS key_soonest
+            FROM rate_limit_cooldowns c
+            LEFT JOIN api_keys k ON k.id = c.key_id
+           WHERE ${clauses.join(' AND ')}
+           GROUP BY c.key_id
+        )
+    `).get(...params) as { paused_keys: number | null; soonest: number | null; latest: number | null } | undefined;
+
+    const pausedKeyCount = Number(row?.paused_keys ?? 0);
+    const soonestResumeAtMs = row?.soonest ?? null;
+    const latestResumeAtMs = row?.latest ?? null;
+    const allReturnSameMinute =
+      pausedKeyCount <= 1 ||
+      (soonestResumeAtMs != null &&
+        latestResumeAtMs != null &&
+        Math.floor(soonestResumeAtMs / 60_000) === Math.floor(latestResumeAtMs / 60_000));
+
+    return {
+      pausedKeyCount,
+      soonestResumeAtMs,
+      allReturnSameMinute,
+    };
+  }) ?? { pausedKeyCount: 0, soonestResumeAtMs: null, allReturnSameMinute: true };
+}
+
+/** One model on one key: the unit a cooldown applies to. */
+export interface PausedRoute {
+  platform: string;
+  modelId: string;
+  keyId: number;
+}
+
+/**
+ * The same summary as getPausedKeysSummary, for the routes ONE request could
+ * have used. The global count includes keys that cannot serve the request (a
+ * text-only provider on an image request), and their return time told the client
+ * to retry long before anything useful was back (#2653). Routes that are not on
+ * a cooldown, or are benched for a website check-in, are ignored, and so are
+ * refused accounts (#2706): the end of that bench brings nothing back.
+ */
+export function summarizePausedRoutes(routes: readonly PausedRoute[], now = Date.now()): PausedKeysSummary {
+  const soonestByKey = new Map<number, number>();
+  for (const { platform, modelId, keyId } of routes) {
+    const expiry = persistedCooldownExpiry(platform, modelId, keyId)
+      ?? cooldowns.get(`${platform}:${modelId}:${keyId}:cooldown`);
+    if (!expiry || expiry <= now) continue;
+    const known = soonestByKey.get(keyId);
+    if (known !== undefined && known <= expiry) continue;
+    if (getCooldownSource(platform, modelId, keyId) === 'checkin') continue;
+    if (getAccountRefusal(platform, modelId, keyId, now) !== null) continue;
+    soonestByKey.set(keyId, expiry);
+  }
+  const returns = [...soonestByKey.values()];
+  const soonest = returns.length > 0 ? Math.min(...returns) : null;
+  return {
+    pausedKeyCount: returns.length,
+    soonestResumeAtMs: soonest,
+    allReturnSameMinute: soonest === null
+      || Math.floor(soonest / 60_000) === Math.floor(Math.max(...returns) / 60_000),
+  };
+}
+
 export function getRateLimitStatus(
   platform: string,
   modelId: string,
@@ -1450,7 +2131,7 @@ export function getRateLimitStatus(
 
   return {
     rpm: { used: requestCount(platform, modelId, keyId, MINUTE, now), limit: limits.rpm },
-    rpd: { used: requestCount(platform, modelId, keyId, DAY, now), limit: limits.rpd },
+    rpd: { used: requestCount(platform, modelId, keyId, dailyWindowMs(platform, now), now), limit: limits.rpd },
     tpm: { used: tokenCount(platform, modelId, keyId, MINUTE, now), limit: limits.tpm },
   };
 }
@@ -1556,6 +2237,17 @@ const CONTEXT_WINDOW_PATTERNS: RegExp[] = [
   /prompt is too long:\s*[\d,]+\s*tokens\s*>\s*([\d,]+)\s*maximum/i,
   // Google: "exceeds the maximum number of tokens allowed (1048576)"
   /exceeds the maximum number of tokens allowed\s*\(([\d,]+)\)/i,
+  // A relay's free tier (#2520): "too long for a free model (limit 8000 input
+  // tokens)". Never followed by "per minute": that is a throughput limit.
+  INPUT_TOKEN_CAP,
+  // Cerebras: "Current length is 70000 while limit is 65536"
+  /current length is [\d,]+ while limit is ([\d,]+)/i,
+  // vLLM: "The decoder prompt (length 40000) is longer than the maximum model
+  // length of 32768", or "the model's context length is only 202752 tokens"
+  /longer than the maximum model length of ([\d,]+)/i,
+  /context length is only ([\d,]+)/i,
+  // LM Studio: "loaded with context length of only 4096 tokens"
+  /context length of only ([\d,]+)/i,
 ];
 // A window below this is almost certainly a misread, and a wrong low value
 // would size the model out of nearly every request until the next catalog sync.
@@ -1567,10 +2259,18 @@ export const MIN_LEARNED_CONTEXT_WINDOW = 1024;
 const UNKNOWN_WINDOW_FRACTION = 0.9;
 // Per-minute / per-day wording marks a throughput ceiling, not a window.
 const THROUGHPUT_REJECTION = /per (minute|day)|\btp[md]\b|rate.?limit/i;
+// "Please reduce the length of the messages or completion" (Groq): prompt plus
+// max_tokens was refused, and the caller's size counts at most
+// OUTPUT_RESERVE_CAP of max_tokens. Without a named limit, the size of the
+// prompt says nothing about the window.
+const COMPLETION_COUNTED = /\bcompletion\b|\bmax_(?:completion_|output_|new_)?tokens\b/i;
 
 function windowFromRefusedSize(message: string | undefined | null, requestTokens: number | undefined): number | null {
   if (requestTokens == null || !Number.isFinite(requestTokens)) return null;
-  if (message && THROUGHPUT_REJECTION.test(message)) return null;
+  if (message && (THROUGHPUT_REJECTION.test(message) || COMPLETION_COUNTED.test(message))) return null;
+  // A byte cap on the HTTP body ("Request body exceeds 512KB") is the relay's
+  // limit, not the model's: the model never read the prompt (#2489).
+  if (isBodySizeLimitMessage(message)) return null;
   const window = Math.floor(requestTokens * UNKNOWN_WINDOW_FRACTION);
   return window >= MIN_LEARNED_CONTEXT_WINDOW ? window : null;
 }
@@ -1601,7 +2301,8 @@ export function parseProviderContextWindow(message: string | undefined | null): 
  * the model provably cannot hold it, so later requests that big route
  * elsewhere instead of being re-shipped to it. Throughput rejections (Groq's
  * per-minute "Request too large ... TPM") are a tpm_limit, not a window, and
- * are left to learnLimitFromError.
+ * are left to learnLimitFromError. A byte cap on the request body teaches no
+ * window either (#2489), nor does a refusal that counts the completion too.
  */
 export function learnContextWindowFromError(
   modelDbId: number,

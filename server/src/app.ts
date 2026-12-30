@@ -6,7 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { keysRouter } from './routes/keys.js';
 import { clientProfilesRouter } from './routes/client-profiles.js';
-import { conversationsRouter } from './routes/conversations.js';
+import { CONVERSATION_BODY_LIMIT, conversationsRouter } from './routes/conversations.js';
 import { logsRouter } from './routes/logs.js';
 import { modelsRouter } from './routes/models.js';
 import { proxyRouter } from './routes/proxy.js';
@@ -29,6 +29,7 @@ import { compressionRouter } from './routes/compression.js';
 import { authRouter } from './routes/auth.js';
 import { docsRouter } from './routes/docs.js';
 import { mcpRouter } from './routes/mcp.js';
+import { agentLinkRouter } from './routes/agent-link.js';
 import { statusRouter, providersRouter } from './routes/status.js';
 import { geminiRouter } from './routes/gemini.js';
 import { ollamaRouter } from './routes/ollama.js';
@@ -42,10 +43,18 @@ import { createProxyRateLimiter, createAdminRateLimiter } from './middleware/rat
 // Password-guess ceiling for GET /api/keys/export. Deliberately low: a real
 // user exports keys occasionally, never ten times a minute.
 const EXPORT_RATE_LIMIT_RPM = 10;
+// Same idea for POST /api/keys/:id/reveal (#1885), which also re-checks the
+// password. Looser than export because a user may copy several keys in a row,
+// but far below the 600/min dashboard limit it used to share.
+const REVEAL_RATE_LIMIT_RPM = 60;
+const REVEAL_PATH_RE = /^\/[^/]+\/reveal\/?$/;
 import { errorHandler } from './middleware/errorHandler.js';
+import { collapseDoubledV1Prefix } from './middleware/doubled-v1.js';
+import { addMissingV1Prefix } from './middleware/missing-v1.js';
 import { clientContextMiddleware } from './lib/client-context.js';
 import type { Config } from './lib/config.js';
 import { loadConfig } from './lib/config.js';
+import { isAllowedWebsite } from './lib/allowed-origins.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -95,6 +104,18 @@ function isHttpsRequest(req: express.Request): boolean {
 // reported in #734.
 function isTrustworthyOrigin(req: express.Request): boolean {
   return isHttpsRequest(req) || LOOPBACK_HOST_RE.test(req.hostname ?? '');
+}
+
+const NON_COMPRESSIBLE_API_PREFIXES = ['/api/chat', '/api/generate'];
+
+/** Compression filter for /api: never touch streaming responses. */
+export function apiCompressionFilter(req: express.Request, res: express.Response): boolean {
+  const url = req.originalUrl || req.url;
+  if (url.startsWith('/v1')) return false;
+  if (NON_COMPRESSIBLE_API_PREFIXES.some(p => url === p || url.startsWith(`${p}/`) || url.startsWith(`${p}?`))) return false;
+  const type = String(res.getHeader('Content-Type') ?? '').toLowerCase();
+  if (type.includes('text/event-stream') || type.includes('application/x-ndjson')) return false;
+  return compression.filter(req, res);
 }
 
 export function createApp(config?: Config) {
@@ -147,7 +168,7 @@ export function createApp(config?: Config) {
         // so editing that script fails the suite instead of silently breaking it.
         scriptSrc: ["'self'", INLINE_BOOTSTRAP_SHA],
         styleSrc: ["'self'", "'unsafe-inline'"],
-        imgSrc: ["'self'", "data:"],
+        imgSrc: ["'self'", "data:", "blob:"],
         connectSrc: ["'self'"],
         fontSrc: ["'self'"],
         formAction: ["'self'"],
@@ -187,10 +208,20 @@ export function createApp(config?: Config) {
 
     next();
   });
-  app.use(cors({
-    origin(origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) {
-      callback(null, !origin || allowedCorsOrigins.has(origin));
-    },
+  // Forgive a doubled `/v1` prefix (#1956). Anthropic-style clients (Claude
+  // Desktop's gateway, Claude Code, the Anthropic SDK) append `/v1/...` to the
+  // base URL themselves, so a user who pastes the OpenAI-style base URL
+  // (`http://host:port/v1`) ends up calling `/v1/v1/models` and gets a bare
+  // 404. Strip the duplicate before any path-scoped middleware or router sees
+  // it, so the request gets the same body limits, rate limiting and auth as
+  // the canonical path.
+  app.use(collapseDoubledV1Prefix);
+  // The opposite slip (#1913): an OpenAI client given the bare origin as its
+  // base URL calls `/models` and `/chat/completions` with no `/v1`.
+  app.use(addMissingV1Prefix);
+  app.use(cors((req, callback) => {
+    const origin = req.headers.origin;
+    callback(null, { origin: !origin || allowedCorsOrigins.has(origin) || isAllowedWebsite(origin, (req as express.Request).path) });
   }));
   // Two-tier JSON body limits. The LLM wire surfaces carry vision payloads —
   // base64 images inline in the body (~33% inflation; google.ts forwards
@@ -203,11 +234,28 @@ export function createApp(config?: Config) {
   // their sessions off mid-conversation. body-parser skips requests whose
   // body was already parsed, so the second parser only sees what the first
   // didn't own; an over-limit body throws from whichever parser matched.
+  // A POST to the bare base URL (`/v1` or `/v1/`) is a chat completion from a
+  // client that uses the URL exactly as typed instead of appending
+  // `/chat/completions` — Tencent WorkBuddy's custom-model form does this.
+  // Before this it fell through to the SPA fallback and got the dashboard's
+  // index.html with a 200, which clients report as an opaque parse failure.
+  // A POST there has no other meaning, so route it to the chat handler. The
+  // rewrite runs before every /v1 middleware so they all see the real path.
+  app.post(['/v1', '/v1/'], (req, _res, next) => {
+    req.url = '/v1/chat/completions' + (req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '');
+    next();
+  });
+
   app.use(
     ['/v1', '/v1beta', '/mcp', '/api/chat', '/api/generate', '/api/embed', '/api/embeddings'],
     express.json({ limit: cfg.requestBodyLimitBytes }),
   );
-  app.use(express.json({ limit: '10mb' }));
+  // Playground saves can carry new screenshots inline next to the transcript;
+  // the router moves them into their own table (routes/conversations.ts). Their
+  // larger body limit is parsed only after requireAuth (see the mount below),
+  // so an unauthenticated caller can never make the server buffer it.
+  const defaultJson = express.json({ limit: '10mb' });
+  app.use((req, res, next) => (req.path.startsWith('/api/conversations') ? next() : defaultJson(req, res, next)));
 
   // Caller identity (IP + User-Agent) for request analytics, carried in
   // AsyncLocalStorage so logRequest() can read it from any depth.
@@ -221,7 +269,7 @@ export function createApp(config?: Config) {
   // brute-forceable credential check without it. Dashboard traffic on the
   // shared /api/embeddings path shares the (generous, configurable) budget.
   app.use(
-    ['/api/tags', '/api/version', '/api/show', '/api/chat', '/api/generate', '/api/embed', '/api/embeddings'],
+    ['/api/tags', '/api/ps', '/api/version', '/api/show', '/api/chat', '/api/generate', '/api/embed', '/api/embeddings'],
     createProxyRateLimiter(cfg.proxyRateLimitRpm),
   );
   app.use(ollamaRouter);
@@ -238,6 +286,11 @@ export function createApp(config?: Config) {
   // for the limiter as the one /api path it did not cover. It still sits below
   // the Ollama /api/* mount above, which carries its own proxy limiter.
   const adminRateLimiter = createAdminRateLimiter();
+  // Gzip admin API JSON (/api only). Mounted before the /api routers so their
+  // responses pass through it. Streaming is never compressed or buffered: no
+  // /v1 (or other proxy surface), no text/event-stream, no Ollama NDJSON
+  // streams (/api/chat, /api/generate); all else defers to the default filter.
+  app.use('/api', compression({ filter: apiCompressionFilter }));
   app.use('/api', adminRateLimiter);
 
   // Dashboard auth (#35): /api/auth/{status,setup,login} bootstrap without a
@@ -245,11 +298,24 @@ export function createApp(config?: Config) {
   // The /v1 proxy keeps its own unified-API-key auth and is NOT gated here.
   app.use('/api/auth', authRouter);
 
+  // Linking an agent on this computer (the setup MCP, `npx freellmapi mcp`).
+  // Start and poll run without a session but only for same-machine callers;
+  // viewing and approving a request need a signed-in dashboard.
+  app.use('/api/agent-link', agentLinkRouter);
+
   // Key export re-verifies the dashboard password, which makes it the one admin
   // endpoint a guesser can attack. The broad limiter above is sized for normal
   // dashboard traffic and far too loose for that, so this path gets its own
   // tight per-IP bucket on top of it.
   app.use('/api/keys/export', createAdminRateLimiter(EXPORT_RATE_LIMIT_RPM));
+  const revealRateLimiter = createAdminRateLimiter(REVEAL_RATE_LIMIT_RPM);
+  app.use('/api/keys', (req, res, next) => {
+    if (req.method === 'POST' && REVEAL_PATH_RE.test(req.path)) {
+      revealRateLimiter(req, res, next);
+      return;
+    }
+    next();
+  });
 
   app.use('/api/keys', requireAuth, keysRouter);
   // Per-client key management (#411). Dashboard-session gated like the rest of
@@ -258,7 +324,7 @@ export function createApp(config?: Config) {
   app.use('/api/client-profiles', requireAuth, clientProfilesRouter);
   // Saved Playground transcripts (the chat sidebar). Dashboard-session gated
   // like every other admin route; the unified /v1 key does not open it.
-  app.use('/api/conversations', requireAuth, conversationsRouter);
+  app.use('/api/conversations', requireAuth, express.json({ limit: CONVERSATION_BODY_LIMIT }), conversationsRouter);
   // Server logs for the dashboard viewer. Dashboard-session gated like the rest
   // of /api — these lines name providers, models and key ids, so the unified
   // /v1 key must not open them.
@@ -338,6 +404,21 @@ export function createApp(config?: Config) {
   // instead of index.html.
   app.use(statusRouter);
 
+  // Unmatched API-surface paths get a JSON 404 that names the right URL, never
+  // the dashboard's HTML (which reached clients as a 200 or an HTML 404 that
+  // OpenAI SDKs can't parse).
+  app.use(['/v1', '/v1beta'], (req, res) => {
+    res.status(404).json({
+      error: {
+        message: `No endpoint at ${req.method} ${req.originalUrl.split('?')[0]}. `
+          + 'For OpenAI-compatible clients, set the base URL to <this server>/v1; '
+          + 'if the client wants the full address, use <this server>/v1/chat/completions.',
+        type: 'invalid_request_error',
+        code: 'unknown_endpoint',
+      },
+    });
+  });
+
   // Error handler (for API routes)
   app.use(errorHandler);
 
@@ -356,7 +437,11 @@ export function createApp(config?: Config) {
     // end their responses upstream and never fall through to this middleware,
     // so nothing (crucially the /v1/chat/completions SSE streams) gets buffered
     // or re-encoded by compression.
-    app.use(compression());
+    // /api responses that fall through to here were already offered to the
+    // /api-scoped compression above; skip them so a body is never wrapped twice.
+    app.use(compression({
+      filter: (req, res) => (req.originalUrl.startsWith('/api') ? false : compression.filter(req, res)),
+    }));
     app.use(express.static(clientDist, {
       // Vite emits content-hashed build assets under assets/ (index-<hash>.js,
       // chunk-<hash>.js, *.css, fonts…). The URL changes whenever the bytes do,
@@ -374,13 +459,18 @@ export function createApp(config?: Config) {
     }));
     // SPA fallback — serve index.html for non-API routes
     app.use((req, res, next) => {
-      if (req.path.startsWith('/api/') || req.path.startsWith('/v1/') || req.path.startsWith('/v1beta/')) {
+      // Only page navigations get index.html; a POST/PUT/DELETE that reached
+      // here is an API call to a path nobody owns.
+      if ((req.method !== 'GET' && req.method !== 'HEAD') || req.path.startsWith('/api/') || req.path.startsWith('/v1/') || req.path.startsWith('/v1beta/')) {
         next();
         return;
       }
       // Same no-cache policy as the statically-served index.html: SPA deep
       // links must revalidate so a redeploy propagates new asset URLs.
-      res.sendFile(path.join(clientDist, 'index.html'), {
+      // `root` keeps the install path out of the dotfile check: `send` returns
+      // 404 for an absolute path with a dot segment (e.g. /root/.hermes/...).
+      res.sendFile('index.html', {
+        root: clientDist,
         headers: { 'Cache-Control': 'no-cache' },
       });
     });

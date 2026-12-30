@@ -37,14 +37,15 @@ export function keysHelp(): string {
     'Options: --url URL, --token TOKEN, --timeout MS (default 30000)',
     'Use FREELLMAPI_DASHBOARD_TOKEN or --token for the dashboard session token.',
     'The unified --api-key / FREELLMAPI_API_KEY is not dashboard authentication.',
-    'Omit --key for hidden terminal input. Keyless providers do not prompt.',
+    'Without --key the key is read from FREELLMAPI_PROVIDER_KEY, piped stdin, or hidden terminal input, in that order.',
+    'Keyless providers do not prompt.',
     'remove requires --id when a platform has multiple keys; test checks all matches.',
     'list shows enabled chat model counts, respecting each key\'s model scope.',
     'add saves the key, then checks it; failed validation leaves it saved and exits 1.',
   ].join('\n');
 }
 
-function gatewayRoot(value: string): string {
+export function gatewayRoot(value: string): string {
   let url: URL;
   try { url = new URL(value.trim()); } catch { throw new Error('--url must be an HTTP(S) gateway URL'); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {

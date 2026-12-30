@@ -4,7 +4,7 @@ import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 // candidate, the terminal status must say WHY it failed and when to retry —
 // 413 when every attempt died on a context/size rejection, 429 + retryAtMs +
 // Retry-After when every candidate is unavailable until a known time, 404 when
-// the model is gone everywhere, 503 when nothing is configured at all, and 502
+// the model is gone everywhere, 400 when nothing is configured at all, and 502
 // (never 500, never a lying 429) for mixed/other upstream failures.
 
 const { mockCheckKeyHealth } = vi.hoisted(() => ({ mockCheckKeyHealth: vi.fn() }));
@@ -290,14 +290,14 @@ describe('exhaustedRetryError honest terminal statuses', () => {
 // ── routingExhaustionBody: zero attempts ran ─────────────────────────────────
 
 describe('routingExhaustionBody (router gave up before any upstream was tried)', () => {
-  it('empty chain / no diagnostics → 503 no_providers_configured', () => {
+  it('empty chain / no diagnostics → 400 no_providers_configured', () => {
     const body = routingExhaustionBody({ message: 'All models exhausted.', status: 429, diagnostics: [] });
-    expect(body.status).toBe(503);
-    expect(body.type).toBe('service_unavailable');
+    expect(body.status).toBe(400);
+    expect(body.type).toBe('invalid_request_error');
     expect(body.code).toBe('no_providers_configured');
   });
 
-  it('every candidate lacks a provider/usable key → 503 no_providers_configured', () => {
+  it('every candidate lacks a provider/usable key → 400 no_providers_configured', () => {
     const body = routingExhaustionBody({
       message: 'All models exhausted: 2 routes checked.',
       status: 429,
@@ -306,8 +306,30 @@ describe('routingExhaustionBody (router gave up before any upstream was tried)',
         'weird/x: no provider registered',
       ],
     });
-    expect(body.status).toBe(503);
+    expect(body.status).toBe(400);
     expect(body.code).toBe('no_providers_configured');
+  });
+
+  // #2569: a missing key is a 400 so agents show it at once, but a key that is only
+  // failing its health check may come back, so the client should keep trying.
+  it.each([
+    ['error', 1, null, 503],
+    ['invalid', 1, null, 400],
+    ['invalid', 1, '2026-12-24 10:00:00', 503],
+    ['invalid', 0, '2026-12-24 10:00:00', 400],
+    ['error', 0, null, 400],
+  ])('a %s key (enabled=%i, last worked %s) answers %i', (keyStatus, enabled, lastHealthy, expected) => {
+    const db = getDb();
+    const { lastInsertRowid } = db.prepare(
+      "INSERT INTO api_keys (platform, label, encrypted_key, iv, auth_tag, status, enabled, last_healthy_at) VALUES ('groq', 't', 'x', 'x', 'x', ?, ?, ?)",
+    ).run(keyStatus, enabled, lastHealthy);
+    try {
+      const body = routingExhaustionBody({ diagnostics: ['groq/llama: no enabled+healthy key for platform'] });
+      expect(body.status).toBe(expected);
+      expect(body.code).toBe('no_providers_configured');
+    } finally {
+      db.prepare('DELETE FROM api_keys WHERE id = ?').run(lastInsertRowid);
+    }
   });
 
   it('every candidate rate-limited/on cooldown → 429 with retryAtMs', () => {
@@ -353,13 +375,58 @@ describe('routingExhaustionBody (router gave up before any upstream was tried)',
     expect(body.type).toBe('invalid_request_error');
   });
 
-  it('capability-filtered candidates keep the router status with a routing_exhausted code', () => {
+  it('vision models all rate-limited (text-only ones skipped) → 429 rate_limit_exceeded, not a capability error', () => {
+    const body = routingExhaustionBody({
+      message: 'All vision-capable models are rate-limited or unavailable for this image request.',
+      status: 429,
+      diagnostics: [
+        'fake/text-only: no vision support',
+        'groq/llama-3.3-70b: 1 key(s) — cooldown:1',
+      ],
+    });
+    expect(body.status).toBe(429);
+    expect(body.code).toBe('rate_limit_exceeded');
+    expect(body.message).toMatch(/vision-capable models are rate-limited/);
+  });
+
+  it('a key mismatch next to a cooling-down key is time-bound, so a rate-limited vision model stays a 429 (#2061)', () => {
+    const body = routingExhaustionBody({
+      message: 'All vision-capable models are rate-limited or unavailable for this image request.',
+      status: 429,
+      diagnostics: [
+        'custom/fake-vision: 2 key(s) — no-resolved-provider:1, cooldown:1',
+        'custom/fake-text: no vision support',
+      ],
+    });
+    expect(body.status).toBe(429);
+    expect(body.code).toBe('rate_limit_exceeded');
+  });
+
+  it('image request whose chain has no routable vision model → 422 no_vision_model (#2061)', () => {
+    const body = routingExhaustionBody({
+      message: 'All vision-capable models are rate-limited or unavailable for this image request.',
+      status: 429,
+      diagnostics: [
+        'custom/fake-text: no vision support',
+        'groq/llama-3.3-70b: no vision support',
+        'custom/fake-vision: 1 key(s) — no-resolved-provider:1',
+        '40 model(s) skipped: no enabled+healthy key for platform (google, zhipu)',
+      ],
+    });
+    expect(body.status).toBe(422);
+    expect(body.kind).toBe('bad_request');
+    expect(body.type).toBe('invalid_request_error');
+    expect(body.code).toBe('no_vision_model');
+    expect(body.message).toMatch(/2 text-only models skipped/);
+  });
+
+  it('a vision-filtered chain where another candidate failed for an unknown reason keeps routing_exhausted', () => {
     const body = routingExhaustionBody({
       message: 'All models exhausted.',
       status: 429,
       diagnostics: [
         'fake/text-only: no vision support',
-        'groq/llama-3.3-70b: 1 key(s) — cooldown:1',
+        'odd/model: provider-specific gate',
       ],
     });
     expect(body.status).toBe(429);
@@ -461,7 +528,7 @@ describe('runFallbackLoop renders honest exhaustion bodies', () => {
     expect(body.code).toBe('context_length_exceeded');
   });
 
-  it('routing exhaustion with zero attempts hands the surface a ready 503 body when nothing is configured', async () => {
+  it('routing exhaustion with zero attempts hands the surface a ready 400 body when nothing is configured', async () => {
     const onRoutingExhausted = vi.fn();
     await runFallbackLoop(hooksSkeleton({
       route: () => {
@@ -476,7 +543,7 @@ describe('runFallbackLoop renders honest exhaustion bodies', () => {
     expect(onRoutingExhausted).toHaveBeenCalledTimes(1);
     const [lastError, , exhaustion] = onRoutingExhausted.mock.calls[0];
     expect(lastError).toBeNull();
-    expect(exhaustion.status).toBe(503);
+    expect(exhaustion.status).toBe(400);
     expect(exhaustion.code).toBe('no_providers_configured');
   });
 });

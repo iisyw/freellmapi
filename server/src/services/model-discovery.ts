@@ -17,9 +17,19 @@ import type { ChatCompletionResponse, ChatMessage, ChatToolDefinition } from '@f
 // the body, cap the list, accept every envelope we've actually seen, and turn
 // any surprise into a clean error instead of a 500.
 
-/** Hard cap on the catalog body we will read. The largest real OpenAI-style
- *  catalog (OpenRouter, ~400 models with metadata) is well under 1 MB. */
-export const MAX_CATALOG_BYTES = 2 * 1024 * 1024;
+/** Hard cap on the catalog body we will read (#488, #1975). Raised default to
+ *  10 MB to accommodate extensive local model listings (Ollama, vLLM, local gateways),
+ *  configurable via CUSTOM_MODEL_CATALOG_MAX_MB. */
+export const DEFAULT_MAX_CATALOG_BYTES = 10 * 1024 * 1024;
+export const MAX_CATALOG_BYTES = DEFAULT_MAX_CATALOG_BYTES;
+
+export function getMaxCatalogBytes(): number {
+  const envVal = Number(process.env.CUSTOM_MODEL_CATALOG_MAX_MB);
+  if (Number.isFinite(envVal) && envVal > 0) {
+    return Math.round(envVal * 1024 * 1024);
+  }
+  return DEFAULT_MAX_CATALOG_BYTES;
+}
 
 /** Hard cap on how many ids we hand back — a checkbox list, not a data dump. */
 export const MAX_DISCOVERED_MODELS = 500;
@@ -272,16 +282,23 @@ function visionFromId(id: string): true | undefined {
 const KIND_ID_MARKERS: ReadonlyArray<readonly [DiscoveredModelKind, RegExp]> = [
   // Embedding first: "embedding" ids sometimes also carry family tokens.
   ['embedding', /^embed(ding)?s?$/],
-  ['embedding', /^bge$/],
-  // Speech-to-text families.
+  ['embedding', /^(bge|gte|e5|minilm|mpnet|text2vec|embeddinggemma)$/],
+  // sentence-transformers' CLIP rows; no chat model carries the bare word.
+  ['embedding', /^clip$/],
+  // Speech-to-text families. `asr`/`stt` also appear glued to a brand token
+  // ("XingChenASR"), which the per-token split never yields as a bare word.
   ['transcription', /^whisper$/],
   ['transcription', /^(asr|stt)$/],
+  ['transcription', /asr$/],
+  ['transcription', /stt$/],
   ['transcription', /^transcri(be|ption)$/],
   ['transcription', /^sensevoice(small|large)?$/],
   ['transcription', /^voxtral$/],
-  // Text-to-speech families.
+  // Text-to-speech families. `tts` is often glued to a brand ("IndexTTS2").
   ['audio', /^tts$/],
+  ['audio', /tts\d*$/],
   ['audio', /^cosyvoice\d*$/],
+  ['audio', /^(kokoro|chatterbox|csm|higgsaudio(v\d+)?)$/],
   // Video generation: Wan2.2's own tokens (`wan2`, `t2v`, `i2v`) plus ids that
   // simply say video (HunyuanVideo, LTX-Video, ...).
   ['video', /^wan\d*$/],
@@ -299,6 +316,33 @@ const KIND_ID_MARKERS: ReadonlyArray<readonly [DiscoveredModelKind, RegExp]> = [
   ['image', /^photomaker(v\d+)?$/],
 ];
 
+// Weaker evidence, tried only when no marker above matched ANY token of the id.
+// First the bare `image` word (gpt-5-image-mini, agnes-image-2.7): it must not
+// beat a `video` token later in the same id ("minimax-...-image-to-video").
+// Then brand names with no modality word at all. A brand that ships both image
+// and video models (Luma: Photon / Ray) is left out, and a modality word beats
+// a brand ("kling-image-3" is an image model).
+const KIND_ID_WORD_MARKERS: ReadonlyArray<readonly [DiscoveredModelKind, RegExp]> = [
+  ['image', /^images?$/],
+];
+const KIND_ID_BRAND_MARKERS: ReadonlyArray<readonly [DiscoveredModelKind, RegExp]> = [
+  ['video', /^kling\d*$/],
+  ['video', /^seedance\d*$/],
+  ['video', /^sora\d*$/],
+  ['video', /^veo\d*$/],
+  ['video', /^pika\d*$/],
+  ['video', /^hailuo\d*$/],
+  ['video', /^runway$/],
+  ['video', /^ltx\d*$/],
+  ['image', /^seedream\d*$/],
+  ['image', /^midjourney$/],
+  ['image', /^ideogram\d*$/],
+  ['image', /^recraft\d*$/],
+  ['image', /^bria$/],
+  ['image', /^banana$/],
+];
+const KIND_ID_MARKER_TIERS = [KIND_ID_MARKERS, KIND_ID_WORD_MARKERS, KIND_ID_BRAND_MARKERS] as const;
+
 // Upstream type metadata beats the id when it exists: a few relays ship a
 // `type`/`task`/`object` per entry ("embedding", "text-to-image", ...). OpenAI's
 // own `object: "model"` says nothing and maps to undefined here.
@@ -315,12 +359,25 @@ const KIND_METADATA_VALUES: ReadonlyArray<readonly [DiscoveredModelKind, RegExp]
  *  type metadata (#1051). Returns a kind or undefined and never 'chat': absence
  *  of a marker is not evidence of anything, and chat stays the default. */
 export function classifyModelId(id: string): DiscoveredModelKind | undefined {
-  for (const token of id.toLowerCase().split(/[^a-z0-9]+/)) {
-    for (const [kind, pattern] of KIND_ID_MARKERS) {
-      if (pattern.test(token)) return kind;
+  const tokens = id.toLowerCase().split(/[^a-z0-9]+/);
+  for (const markers of KIND_ID_MARKER_TIERS) {
+    for (const token of tokens) {
+      for (const [kind, pattern] of markers) {
+        if (pattern.test(token)) return kind;
+      }
     }
   }
   return undefined;
+}
+
+/** A vision verdict keeps a model on chat unless its kind is one a chat model
+ *  can never be. "LLaVA-NeXT-Video" is a chat model that watches video, and
+ *  OpenRouter's gemini-*-image answers on /chat/completions, so vision still
+ *  beats video and image (#1051). An embedding, speech-to-text or speech model
+ *  that carries a VL token ("Qwen3-VL-Embedding-8B") can only 400 on chat. */
+function kindDespiteVision(kind: DiscoveredModelKind | undefined, vision: boolean | undefined): DiscoveredModelKind | undefined {
+  if (vision === true && (kind === 'video' || kind === 'image')) return undefined;
+  return kind;
 }
 
 function kindFromMetadata(record: Record<string, unknown>): DiscoveredModelKind | undefined {
@@ -343,10 +400,10 @@ function toDiscovered(entry: unknown): DiscoveredModel | null {
     const bare: DiscoveredModel = { id, ownedBy: null };
     const bareVision = visionFromId(id);
     if (bareVision !== undefined) bare.vision = bareVision;
-    if (bareVision !== true) {
-      const bareKind = classifyModelId(id);
-      if (bareKind !== undefined) bare.kind = bareKind;
-    }
+    // An embedding/speech family outranks the VL token (`Qwen3-VL-Embedding-8B`);
+    // see kindDespiteVision.
+    const bareKind = kindDespiteVision(classifyModelId(id), bareVision);
+    if (bareKind !== undefined) bare.kind = bareKind;
     return bare;
   }
   const record = asRecord(entry);
@@ -367,12 +424,11 @@ function toDiscovered(entry: unknown): DiscoveredModel | null {
   // `??` not `||`: an upstream that explicitly says false keeps saying false.
   const vision = visionOf(record) ?? visionFromId(id);
   if (vision !== undefined) model.vision = vision;
-  // Metadata wins over the id; a vision verdict wins over both — a VL model is
-  // a chat model that sees, not a media model (#1051).
-  if (vision !== true) {
-    const kind = kindFromMetadata(record) ?? classifyModelId(id);
-    if (kind !== undefined) model.kind = kind;
-  }
+  // Metadata wins over the id. A VL model is a chat model that sees (#1051),
+  // but an embedding/speech family that carries a VL token is not: see
+  // kindDespiteVision.
+  const kind = kindDespiteVision(kindFromMetadata(record) ?? classifyModelId(id), vision);
+  if (kind !== undefined) model.kind = kind;
   return model;
 }
 
@@ -410,7 +466,7 @@ export function parseModelCatalog(payload: unknown): DiscoveredModel[] {
  * the moment it runs past the cap, so a base_url pointed at something that
  * never stops can't take the process with it.
  */
-export async function readCappedBody(res: Response, maxBytes = MAX_CATALOG_BYTES): Promise<string> {
+export async function readCappedBody(res: Response, maxBytes = getMaxCatalogBytes()): Promise<string> {
   const tooLarge = () => new ModelDiscoveryError(
     502, `The endpoint's model list is larger than ${Math.round(maxBytes / 1024)} KB — refusing to read it.`,
   );
@@ -523,8 +579,17 @@ export async function discoverProviderModels(
 }
 
 /** Output cap on the probe request. Exported so the test can assert the floor
- *  rather than a magic number. See the call site for why it is not 1. */
-export const PROBE_MAX_TOKENS = 4;
+ *  rather than a magic number. See the call site for why it is not 1 — and
+ *  not 4 either: a reasoning model spends its first ~25 tokens thinking and
+ *  answers a 4-token ping with an empty reply (#903 follow-up). 64 matches the
+ *  background model probe (services/model-probe.ts). */
+export const PROBE_MAX_TOKENS = 64;
+
+/** Output cap on the reasoning capability probe. 16 used to be enough for
+ *  "63", but a reasoning model burns that budget on hidden reasoning before
+ *  any visible text, so "Probe now" reported a reasoning model as
+ *  "reasoning: no" (#903 follow-up). Still a rounding error in cost. */
+export const REASONING_PROBE_MAX_TOKENS = 256;
 
 /** Result of a capability probe (#874, phase 1). The `ping` latency/sample
  *  fields are unchanged from the original probe; `reasoning` and `toolCalls`
@@ -602,8 +667,9 @@ export async function probeEndpointModel(
       // Not 1: several relays enforce a floor above it and 400 the probe
       // outright ("max_tokens must be greater than 2" on b.ai's
       // deepseek-v4-flash, #903), so a probe that only wanted to measure
-      // latency reported the endpoint as broken. 4 clears the floors seen so
-      // far and still costs a rounding error.
+      // latency reported the endpoint as broken. 64 clears those floors and
+      // the budget a reasoning model spends before any visible text, and
+      // still costs a rounding error.
       { max_tokens: PROBE_MAX_TOKENS },
     );
   } catch (err) {
@@ -690,8 +756,9 @@ export async function probeModelCapabilities(
   modelId: string,
 ): Promise<ProbeCapabilities> {
   // Reasoning probe: a deterministic arithmetic puzzle. A reply containing the
-  // expected answer token is counted as "reasons". We allow a little headroom
-  // (max_tokens 16) so the model can emit "63" without being cut off mid-number.
+  // expected answer token is counted as "reasons". The budget
+  // (REASONING_PROBE_MAX_TOKENS) leaves room for a reasoning model's hidden
+  // thinking before it emits "63", so it is not cut off into a false "no".
   // `undefined` is the honest starting value: it means "we did not find out".
   // Only a completed probe may downgrade it to `false`.
   let reasoning: boolean | undefined;
@@ -700,7 +767,7 @@ export async function probeModelCapabilities(
       { role: 'user', content: REASONING_PROBE_PROMPT },
     ];
     const reasoningRes = await provider.chatCompletion(apiKey, reasoningMessages, modelId, {
-      max_tokens: 16,
+      max_tokens: REASONING_PROBE_MAX_TOKENS,
       temperature: 0,
     });
     const text = textOfCompletion(reasoningRes);

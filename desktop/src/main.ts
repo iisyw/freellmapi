@@ -1,16 +1,24 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, dialog, ipcMain, clipboard, nativeTheme, net, screen, shell, type Tray } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, clipboard, Menu, nativeTheme, net, screen, shell, type Tray } from 'electron';
 import { startServer, ensureSessionToken, getUnifiedApiKey, isAutoUpdateCheckEnabled, backupBeforeUpdate, outboundProxyUrl, setCatalogFallbackFetch } from './server.mjs';
 import { loadConfig, saveConfig } from './config.js';
 import { installFileLogger } from './logger.js';
-import { buildTray, refreshTrayLocale } from './tray.js';
+import { buildTray, refreshTrayLocale, refreshTrayMenu } from './tray.js';
 import { trayIsInMenuBar } from './tray-visibility.js';
 import { shouldOpenDashboardOnLaunch } from './tray-platform.js';
-import { openDashboard } from './window.js';
+import { registerAgentSetup } from './agent-setup.js';
+import { getDashboardWindow, openDashboard } from './window.js';
+import { serveDashboardInProcess, usesInProcessDashboard } from './dashboard-transport.js';
+import { logLoopbackState } from './loopback-check.js';
 import { todayStats, hourlyRequests, successRateToday } from './stats.js';
 import { normalizeLocale, nativeStrings, type NativeLocale } from './i18n.js';
+import { installGpuRecovery } from './gpu-recovery-host.js';
+import { checkDashboardFiles } from './dashboard-health-host.js';
 import { initUpdater, getUpdateState, checkForUpdates, downloadUpdate, installUpdate, checkFromTray } from './updater.js';
+import { gatewayBaseUrl, parseBaseUrlKind } from './base-urls.js';
+import { appMenuTemplate, contextMenuTemplate } from './edit-menu.js';
+import { devDockIconPath } from './dock-icon.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PORT = 31415;
@@ -28,6 +36,9 @@ if (!app.requestSingleInstanceLock()) {
   // without this the server's console output — the password-reset code above
   // all (#824) — is written nowhere the user can read it.
   installFileLogger();
+
+  // Before 'ready': GPU switches only take effect if set now (#1759).
+  installGpuRecovery();
 
   let resolvedPort = DEFAULT_PORT;
   let sessionToken = '';
@@ -59,6 +70,14 @@ if (!app.requestSingleInstanceLock()) {
   let locale: NativeLocale = normalizeLocale(
     (process.env.FREEAPI_LOCALE as string | undefined) ?? loadConfig().locale,
   );
+
+  // macOS: our own menu, so the Edit roles (and with them Cmd+X/C/V/A/Z in
+  // every field) are there on purpose, in the dashboard's language (#2503).
+  // Windows and Linux keep Electron's hidden stock menu (#703).
+  const applyAppMenu = () => {
+    const template = appMenuTemplate(process.platform, locale);
+    if (template) Menu.setApplicationMenu(Menu.buildFromTemplate(template as Electron.MenuItemConstructorOptions[]));
+  };
 
   app.on('second-instance', () => {
     if (sessionToken) openDashboard(resolvedPort, sessionToken);
@@ -101,7 +120,17 @@ if (!app.requestSingleInstanceLock()) {
         shell.openExternal(url);
       }
     });
+    // Electron shows no right-click menu unless the app builds one, so the
+    // key field had no Paste (#2503). Fields and selected text get one.
+    contents.on('context-menu', (_event, params) => {
+      const template = contextMenuTemplate(params, locale);
+      if (!template) return;
+      Menu.buildFromTemplate(template as Electron.MenuItemConstructorOptions[])
+        .popup({ window: BrowserWindow.fromWebContents(contents) ?? undefined });
+    });
   });
+
+  registerAgentSetup({ port: () => resolvedPort, key: getUnifiedApiKey, dashboard: getDashboardWindow });
 
   // ── popover IPC ──────────────────────────────────────────────────────────
   ipcMain.handle('freeapi:snapshot', () => {
@@ -145,13 +174,16 @@ if (!app.requestSingleInstanceLock()) {
     locale = next;
     saveConfig({ ...loadConfig(), locale });
     refreshTrayLocale(locale);
+    applyAppMenu();
     // Re-label the popover if it's open (snapshot now carries the new strings).
     const { getPopoverWindow } = await import('./popover.js');
     getPopoverWindow()?.webContents.send('freeapi:refresh');
   });
   ipcMain.handle('freeapi:open-dashboard', () => openDashboard(resolvedPort, sessionToken));
-  ipcMain.handle('freeapi:copy-base-url', () => clipboard.writeText(`http://127.0.0.1:${resolvedPort}/v1`));
+  ipcMain.handle('freeapi:copy-base-url', (_e, kind: unknown) =>
+    clipboard.writeText(gatewayBaseUrl(resolvedPort, parseBaseUrlKind(kind))));
   ipcMain.handle('freeapi:copy-api-key', () => clipboard.writeText(getUnifiedApiKey()));
+  ipcMain.handle('freeapi:get-login-item', () => app.getLoginItemSettings().openAtLogin);
   ipcMain.handle('freeapi:set-login-item', (_e, open: boolean) => app.setLoginItemSettings({ openAtLogin: open }));
   ipcMain.handle('freeapi:quit', () => app.quit());
   // Dashboard → the in-app updater (preload __FREEAPI_UPDATER__). Each call
@@ -186,7 +218,8 @@ if (!app.requestSingleInstanceLock()) {
         detail:
           'The server will bind to 0.0.0.0 so other devices (Tailscale, VMs, ' +
           'phones on your Wi-Fi) can reach it at http://<this-machine-ip>:' +
-          `${resolvedPort}/v1.\n\nThe API is protected only by your unified ` +
+          `${resolvedPort}/v1 (OpenAI-style clients) or http://<this-machine-ip>:` +
+          `${resolvedPort} (Claude / Anthropic clients, no /v1).\n\nThe API is protected only by your unified ` +
           'API key. Only do this on a network you trust. The app will restart ' +
           'to apply the change.',
       });
@@ -241,6 +274,9 @@ if (!app.requestSingleInstanceLock()) {
   // puts it back, no relaunch either way.
   function applyDockVisibility(show: boolean): void {
     if (process.platform !== 'darwin') return;
+    // Unpackaged runs would otherwise show Electron's own Dock icon.
+    const devIcon = devDockIconPath(app.isPackaged, __dirname);
+    if (show && devIcon) app.dock?.setIcon(devIcon);
     if (show) void app.dock?.show();
     else app.dock?.hide();
   }
@@ -249,9 +285,11 @@ if (!app.requestSingleInstanceLock()) {
     const next = !(loadConfig().showInDock ?? true);
     saveConfig({ ...loadConfig(), showInDock: next });
     applyDockVisibility(next);
+    refreshTrayMenu();
   }
 
   app.whenReady().then(async () => {
+    applyAppMenu();
     applyDockVisibility(loadConfig().showInDock ?? true);
 
     const cfg = loadConfig();
@@ -263,6 +301,9 @@ if (!app.requestSingleInstanceLock()) {
     const clientDist = app.isPackaged
       ? path.join(process.resourcesPath, 'client-dist')
       : path.join(repoRoot, 'client/dist');
+    // A dashboard file that is gone (a broken install, an antivirus
+    // quarantine) leaves the window black; say which one in the log (#2477).
+    checkDashboardFiles(clientDist);
 
     // LAN access binds the embedded server to 0.0.0.0 so Tailscale / VMs / other
     // devices can reach it (#442, #418). Off by default — 127.0.0.1 keeps the
@@ -285,6 +326,8 @@ if (!app.requestSingleInstanceLock()) {
         try { return outboundProxyUrl(); } catch { return ''; }
       },
       getLocale: () => locale,
+      // The Linux tray menu is attached, not rebuilt per click (#1804).
+      onChange: () => refreshTrayMenu(),
     });
 
     // License activation and catalog sync retry through Chromium's network
@@ -293,13 +336,16 @@ if (!app.requestSingleInstanceLock()) {
     setCatalogFallbackFetch((input, init) => net.fetch(String(input), init));
 
     try {
-      const { port } = await startServer({
+      const { server, port } = await startServer({
         dbPath,
         clientDist,
         host,
         preferredPort: cfg.port ?? DEFAULT_PORT,
       });
       resolvedPort = port;
+      // Before the first window opens: Windows' loopback can be broken (#2660).
+      if (usesInProcessDashboard(process.platform)) serveDashboardInProcess(server, port);
+      if (process.platform === 'win32') void logLoopbackState();
       saveConfig({ ...cfg, port });
       sessionToken = ensureSessionToken();
       // The server is already up, so a tray that fails to build must not take
@@ -344,7 +390,6 @@ if (!app.requestSingleInstanceLock()) {
       if (tray && process.env.FREEAPI_SHOT && !app.isPackaged) {
         const fs = await import('node:fs');
         const { togglePopover, getPopoverWindow } = await import('./popover.js');
-        const { getDashboardWindow } = await import('./window.js');
         const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
         await sleep(800);
         togglePopover(tray);

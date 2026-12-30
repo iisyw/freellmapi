@@ -26,6 +26,7 @@ import { Tooltip } from '@/components/tooltip'
 import { SUPPORTED_LOCALES, type Locale, useI18n } from '@/i18n'
 import { type Theme, useTheme } from '@/theme-context'
 import { apiFetch } from '@/lib/api'
+import { useDesktopLoginItem } from '@/lib/desktop-login-item'
 
 // Small info affordance used next to labels a first-time user can't be expected
 // to understand. It's a real <button> so it reaches the tooltip by keyboard
@@ -545,9 +546,96 @@ function PreviewSection({ state }: { state: CompressionState }) {
   )
 }
 
-function GeneralSection() {
+type SystemDateMode = 'off' | 'web_search' | 'always'
+
+function GeneralSection({ open }: { open: boolean }) {
   const { t } = useI18n()
   const { theme, setTheme } = useTheme()
+  const loginItem = useDesktopLoginItem()
+  const [systemDateMode, setSystemDateMode] = useState<SystemDateMode>('off')
+  const [readyOnlyModels, setReadyOnlyModels] = useState(false)
+  const [providerModels, setProviderModels] = useState(false)
+  const [keepPartialAnswers, setKeepPartialAnswers] = useState(false)
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    apiFetch<{ mode: SystemDateMode }>('/api/settings/system-date')
+      .then(res => {
+        if (!cancelled && (res.mode === 'off' || res.mode === 'web_search' || res.mode === 'always')) {
+          setSystemDateMode(res.mode)
+        }
+      })
+      .catch(() => { /* keep default when offline/test env */ })
+    apiFetch<{ enabled: boolean }>('/api/settings/models-ready-only')
+      .then(res => {
+        if (!cancelled && typeof res.enabled === 'boolean') setReadyOnlyModels(res.enabled)
+      })
+      .catch(() => { /* keep default when offline/test env */ })
+    apiFetch<{ enabled: boolean }>('/api/settings/models-provider-qualified')
+      .then(res => {
+        if (!cancelled && typeof res.enabled === 'boolean') setProviderModels(res.enabled)
+      })
+      .catch(() => { /* keep default when offline/test env */ })
+    apiFetch<{ enabled: boolean }>('/api/settings/graceful-midstream-close')
+      .then(res => {
+        if (!cancelled && typeof res.enabled === 'boolean') setKeepPartialAnswers(res.enabled)
+      })
+      .catch(() => { /* keep default when offline/test env */ })
+    return () => { cancelled = true }
+  }, [open])
+
+  function updateReadyOnlyModels(next: boolean) {
+    const prev = readyOnlyModels
+    setReadyOnlyModels(next)
+    apiFetch<{ enabled: boolean }>('/api/settings/models-ready-only', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled: next }),
+    })
+      .then(res => setReadyOnlyModels(res.enabled))
+      .catch(() => {
+        setReadyOnlyModels(prev)
+      })
+  }
+
+  // #2634: also list `groq:llama-3.3-70b` style names on /v1/models.
+  function updateProviderModels(next: boolean) {
+    const prev = providerModels
+    setProviderModels(next)
+    apiFetch<{ enabled: boolean }>('/api/settings/models-provider-qualified', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled: next }),
+    })
+      .then(res => setProviderModels(res.enabled))
+      .catch(() => {
+        setProviderModels(prev)
+      })
+  }
+
+  // #2370: end a failed streamed chat reply with the text so far, not an error.
+  function updateKeepPartialAnswers(next: boolean) {
+    const prev = keepPartialAnswers
+    setKeepPartialAnswers(next)
+    apiFetch<{ enabled: boolean }>('/api/settings/graceful-midstream-close', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled: next }),
+    })
+      .then(res => setKeepPartialAnswers(res.enabled))
+      .catch(() => {
+        setKeepPartialAnswers(prev)
+      })
+  }
+
+  function updateSystemDateMode(next: SystemDateMode) {
+    const prev = systemDateMode
+    setSystemDateMode(next)
+    apiFetch<{ mode: SystemDateMode }>('/api/settings/system-date', {
+      method: 'PUT',
+      body: JSON.stringify({ mode: next }),
+    }).catch(() => {
+      setSystemDateMode(prev)
+    })
+  }
 
   return (
     <>
@@ -572,6 +660,69 @@ function GeneralSection() {
           />
         )}
       />
+      <Row
+        label={t('settings.injectSystemDate')}
+        hint={t('settings.injectSystemDateHelp')}
+        control={(
+          <OptionBar
+            value={systemDateMode}
+            onValueChange={updateSystemDateMode}
+            options={[
+              { value: 'off', label: t('settings.injectSystemDateOff') },
+              { value: 'web_search', label: t('settings.injectSystemDateWebSearch') },
+              { value: 'always', label: t('settings.injectSystemDateAlways') },
+            ]}
+            ariaLabel={t('settings.injectSystemDate')}
+            className="w-full grid-cols-3 sm:w-72"
+          />
+        )}
+      />
+      <Row
+        label={t('settings.readyOnlyModels')}
+        hint={t('settings.readyOnlyModelsHelp')}
+        control={(
+          <Switch
+            aria-label={t('settings.readyOnlyModels')}
+            checked={readyOnlyModels}
+            onCheckedChange={checked => updateReadyOnlyModels(checked)}
+          />
+        )}
+      />
+      <Row
+        label={t('settings.providerModels')}
+        hint={t('settings.providerModelsHelp')}
+        control={(
+          <Switch
+            aria-label={t('settings.providerModels')}
+            checked={providerModels}
+            onCheckedChange={checked => updateProviderModels(checked)}
+          />
+        )}
+      />
+      <Row
+        label={t('settings.keepPartialAnswers')}
+        hint={t('settings.keepPartialAnswersHelp')}
+        control={(
+          <Switch
+            aria-label={t('settings.keepPartialAnswers')}
+            checked={keepPartialAnswers}
+            onCheckedChange={checked => updateKeepPartialAnswers(checked)}
+          />
+        )}
+      />
+      {loginItem.enabled !== null && (
+        <Row
+          label={t('settings.startAtLogin')}
+          hint={t('settings.startAtLoginHelp')}
+          control={(
+            <Switch
+              aria-label={t('settings.startAtLogin')}
+              checked={loginItem.enabled}
+              onCheckedChange={checked => void loginItem.toggle(checked)}
+            />
+          )}
+        />
+      )}
     </>
   )
 }
@@ -634,7 +785,7 @@ export function SettingsDialog({
 
           {/* min-height keeps the popup from resizing as sections are switched. */}
           <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:min-h-[27rem] sm:px-6 sm:py-6">
-            {section === 'general' && <GeneralSection />}
+            {section === 'general' && <GeneralSection open={open} />}
             {loading && (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="size-4 animate-spin" />

@@ -25,6 +25,21 @@ import { startCloudflareCall, type CloudflareNeuronCall } from '../services/clou
 const CHAT_TIMEOUT_MS = providerTimeoutMs('cloudflare', 60_000);
 const GLM_47_FLASH_TIMEOUT_MS = 200_000;
 
+// Workers AI's OpenAI-compatible endpoint sends a token that is a bare number
+// as a JSON number: a streamed "2024" arrives as `"delta":{"content":2}`,
+// `{"content":0}`, `{"content":2}`, `{"content":4}` (seen live 18 Dec 2026 on
+// @cf/qwen/qwen2.5-coder-32b-instruct). The OpenAI contract, and every reader
+// downstream (Playground, Anthropic and Responses translation, proxy text
+// capture), expects a string, so those digits were dropped and maths or code
+// came out wrong. Turn number and boolean content back into its text here, at
+// the one place Cloudflare chunks enter the gateway.
+function textifyScalarContent(m: { content?: unknown; reasoning_content?: unknown }): void {
+  for (const field of ['content', 'reasoning_content'] as const) {
+    const v = m[field];
+    if (typeof v === 'number' || typeof v === 'boolean') m[field] = String(v);
+  }
+}
+
 export class CloudflareProvider extends BaseProvider {
   readonly platform = 'cloudflare' as const;
   readonly name = 'Cloudflare Workers AI';
@@ -98,7 +113,10 @@ export class CloudflareProvider extends BaseProvider {
       }),
       // 'request' bounds: the deadline covers the body read too, so a 200
       // whose body hangs aborts instead of stalling res.json() forever.
-    }, this.timeoutFor(modelId, options?.timeoutMs), { signal: options?.signal, timeoutBounds: 'request' });
+    }, this.timeoutFor(modelId, options?.timeoutMs), { signal: options?.signal, timeoutBounds: 'request' })
+      // No answer (timeout, transport): Cloudflare may still bill, so keep the
+      // call's likely cost, and close the reservation.
+      .catch((e: unknown) => { meter.settle(null); throw e; });
     recordQuotaObservationsFromResponse(res, {
       platform: this.platform,
       keyId: quotaContext?.keyId,
@@ -115,7 +133,7 @@ export class CloudflareProvider extends BaseProvider {
       throw providerHttpError(res, `Cloudflare API error ${res.status}: ${(err as any).error?.message ?? (err as any).errors?.[0]?.message ?? res.statusText}`, err);
     }
 
-    const data = await res.json() as ChatCompletionResponse;
+    const data = await res.json().catch((e: unknown) => { meter.settle(null); throw e; }) as ChatCompletionResponse;
     meter.settle(data.usage
       ? { inputTokens: data.usage.prompt_tokens ?? inputTokens, outputTokens: data.usage.completion_tokens ?? 0 }
       : null);
@@ -123,7 +141,9 @@ export class CloudflareProvider extends BaseProvider {
     // as a leading `<think>…</think>` block in content; move it to
     // reasoning_content (no-op for messages without the tag).
     for (const choice of data.choices ?? []) {
-      if (choice?.message) extractThinkFromMessage(choice.message);
+      if (!choice?.message) continue;
+      textifyScalarContent(choice.message);
+      extractThinkFromMessage(choice.message);
     }
     data._routed_via = { platform: 'cloudflare', model: modelId };
     return data;
@@ -162,7 +182,8 @@ export class CloudflareProvider extends BaseProvider {
       }),
       // Default 'headers' bounds: the deadline dies at response headers, and
       // the client signal + stall watchdog own the stream from there.
-    }, this.timeoutFor(modelId, options?.timeoutMs), { signal: options?.signal });
+    }, this.timeoutFor(modelId, options?.timeoutMs), { signal: options?.signal })
+      .catch((e: unknown) => { meter.settle(null); throw e; });
     recordQuotaObservationsFromResponse(res, {
       platform: this.platform,
       keyId: quotaContext?.keyId,
@@ -193,6 +214,7 @@ export class CloudflareProvider extends BaseProvider {
         for (const choice of chunk.choices ?? []) {
           const d = choice?.delta;
           if (!d) continue;
+          textifyScalarContent(d);
           chars += (d.content?.length ?? 0) + (d.reasoning_content?.length ?? 0);
           for (const call of d.tool_calls ?? []) chars += (call.function?.name?.length ?? 0) + (call.function?.arguments?.length ?? 0);
         }
